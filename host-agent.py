@@ -382,8 +382,8 @@ def send_auth_code(recipient, code, purpose):
 def send_invitation_email(recipient, role, token):
     link = f"https://minecraft.tmpserver.com/?invite={token}"
     safe_role = html.escape(role.title())
-    text = f"You have been invited to TMP Server as a global {role.title()} collaborator. This role applies across tmpserver.com, mail.tmpserver.com, cloud.tmpserver.com, and minecraft.tmpserver.com. Open this one-time link within 7 days to create your password: {link}"
-    markup = f'<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;padding:24px;color:#182230"><p style="letter-spacing:.12em;font-size:12px;color:#527b68">TMP SERVER / COLLABORATOR ACCESS</p><h1 style="font-size:22px">Global TMP {safe_role} invitation</h1><p>Set a password to accept this invitation. This link expires in 7 days and can be used once.</p><p><a href="{html.escape(link, quote=True)}">Accept invitation</a></p></div>'
+    text = f"You have been invited to TMP Server's Minecraft operations panel as a Minecraft-only {role.title()}. Collaborator access is limited to Minecraft; it does not include the dashboard, Mail, or Cloud sites. Open this one-time link within 7 days to create your password: {link}"
+    markup = f'<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;padding:24px;color:#182230"><p style="letter-spacing:.12em;font-size:12px;color:#527b68">TMP SERVER / MINECRAFT COLLABORATION</p><h1 style="font-size:22px">Minecraft {safe_role} invitation</h1><p>This collaborator account is limited to the Minecraft operations panel; it does not include the dashboard, Mail, or Cloud sites. Set a password to accept this one-time link. It expires in 7 days.</p><p><a href="{html.escape(link, quote=True)}">Accept Minecraft invitation</a></p></div>'
     send_tmp_auth_email(recipient, "TMP Server collaborator invitation", text, markup)
 
 

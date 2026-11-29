@@ -99,42 +99,51 @@ class SharedAuthTests(unittest.TestCase):
         self.assertEqual(row["failed_attempts"], 0)
         self.assertEqual(row["lockout_until"], 0)
 
-    def test_global_viewer_and_admin_route_policy(self):
+    def test_collaborators_are_limited_to_minecraft_routes(self):
         allows = auth.collaborator_role_allows
         viewer_reads = (
-            "/api/state", "/api/settings", "/api/websites", "/api/cloud/files",
-            "/api/cloud/download", "/api/cloud/preview", "/api/gmail/status",
-            "/api/gmail/proxy/labels", "/api/gmail/proxy/messages",
-            "/api/gmail/proxy/messages/msg_abc123", "/api/minecraft/overview",
-            "/api/minecraft/settings", "/api/minecraft/logs",
+            "/api/minecraft/overview", "/api/minecraft/settings", "/api/minecraft/logs",
         )
         for path in viewer_reads:
             self.assertTrue(allows("viewer", "GET", path), path)
-        for path in ("/api/logs", "/api/auth/users", "/api/auth/invitations", "/api/gmail/proxy/messages/send", "/api/minecraft/plugins", "/api/minecraft/players"):
+        non_minecraft_reads = (
+            "/api/state", "/api/settings", "/api/websites", "/api/cloud/files",
+            "/api/cloud/download", "/api/cloud/preview", "/api/gmail/status",
+            "/api/gmail/proxy/labels", "/api/gmail/proxy/messages",
+            "/api/gmail/proxy/messages/msg_abc123", "/api/logs",
+            "/api/auth/users", "/api/auth/invitations",
+        )
+        for path in non_minecraft_reads + ("/api/minecraft/plugins", "/api/minecraft/players"):
             self.assertFalse(allows("viewer", "GET", path), path)
-        for path in ("/api/logs", "/api/minecraft/plugins", "/api/minecraft/players"):
+        for path in viewer_reads + ("/api/minecraft/plugins", "/api/minecraft/players"):
             self.assertTrue(allows("admin", "GET", path), path)
-        self.assertFalse(allows("admin", "GET", "/api/gmail/proxy/messages/send"))
+        for path in non_minecraft_reads:
+            self.assertFalse(allows("admin", "GET", path), path)
         viewer_writes = (
-            "/api/minecraft/settings", "/api/minecraft/plugins/delete", "/api/cloud/delete",
-            "/api/cloud/upload-chunk", "/api/websites", "/api/websites/demo/delete",
-            "/api/gmail/proxy/messages/send", "/api/gmail/proxy/messages/msg_abc123/modify",
+            "/api/minecraft/settings", "/api/minecraft/plugins/delete", "/api/minecraft/whitelist",
+            "/api/cloud/delete", "/api/cloud/upload-chunk", "/api/websites",
+            "/api/gmail/proxy/messages/send",
         )
         for path in viewer_writes:
             self.assertFalse(allows("viewer", "POST", path), path)
-        admin_writes = (
-            "/api/minecraft/settings", "/api/minecraft/plugins/delete", "/api/cloud/delete",
-            "/api/cloud/upload-chunk", "/api/cloud/folder", "/api/websites",
-            "/api/websites/demo/delete", "/api/websites/demo/deploy",
+        admin_minecraft_writes = (
+            "/api/minecraft/settings", "/api/minecraft/plugins/upload", "/api/minecraft/plugins/delete",
+            "/api/minecraft/whitelist", "/api/minecraft/command", "/api/minecraft/lifecycle",
+            "/api/minecraft/backup", "/api/minecraft/players",
+        )
+        for path in admin_minecraft_writes:
+            self.assertTrue(allows("admin", "POST", path), path)
+        admin_non_minecraft_writes = (
+            "/api/cloud/delete", "/api/cloud/upload-chunk", "/api/cloud/folder",
+            "/api/websites", "/api/websites/demo/delete", "/api/websites/demo/deploy",
             "/api/gmail/proxy/messages/send", "/api/gmail/proxy/messages/msg_abc123/modify",
         )
-        for path in admin_writes:
-            self.assertTrue(allows("admin", "POST", path), path)
-        self.assertTrue(allows("admin", "GET", "/api/logs"))
+        for path in admin_non_minecraft_writes:
+            self.assertFalse(allows("admin", "POST", path), path)
         for path in ("/api/auth/invitations", "/api/auth/users/role", "/api/auth/mfa/disable", "/api/gmail/access-token", "/api/gmail/disconnect"):
             self.assertFalse(allows("admin", "POST", path), path)
-        self.assertFalse(allows("viewer", "GET", "/api/gmail/proxy/messages/msg/modify"))
-        self.assertFalse(allows("viewer", "GET", "/api/gmail/proxy/unknown"))
+        self.assertFalse(allows("viewer", "GET", "/api/minecraft/command"))
+        self.assertFalse(allows("viewer", "DELETE", "/api/minecraft/settings"))
 
     def test_recovery_revokes_sessions_and_invitation_role_is_scoped(self):
         owner = self.bootstrap()

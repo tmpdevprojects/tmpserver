@@ -74,20 +74,20 @@ export default function TMPAccountSecurity({ embedded = false }: Props) {
     event.preventDefault(); setBusy(true); setError(""); setNotice("");
     try {
       await post("/api/auth/invitations", { email: email.trim(), role });
-      setEmail(""); setNotice(`Invitation sent to ${email.trim()} for TMP Server, Mail, Cloud, and Minecraft.`); await loadCollaborators();
+      setEmail(""); setNotice(`Minecraft-only invitation sent to ${email.trim()}.`); await loadCollaborators();
     } catch (failure) { setError(failure instanceof Error ? failure.message : "Could not send the invitation."); }
     finally { setBusy(false); }
   }
 
   async function updateRole(person: Collaborator, nextRole: "admin" | "viewer") {
     setBusy(true); setError(""); setNotice("");
-    try { await post("/api/auth/users/role", { id: person.id, role: nextRole }); setNotice(`${person.email} is now a TMP ${nextRole}.`); await loadCollaborators(); }
+    try { await post("/api/auth/users/role", { id: person.id, role: nextRole }); setNotice(`${person.email} is now a Minecraft ${nextRole}.`); await loadCollaborators(); }
     catch (failure) { setError(failure instanceof Error ? failure.message : "Could not update role."); }
     finally { setBusy(false); }
   }
 
   async function removeUser(person: Collaborator) {
-    if (!window.confirm(`Remove ${person.email}'s shared TMP access across all four sites and revoke their sessions?`)) return;
+    if (!window.confirm(`Remove ${person.email}'s Minecraft panel access and revoke their sessions?`)) return;
     setBusy(true); setError(""); setNotice("");
     try { await post("/api/auth/users/remove", { id: person.id }); setNotice(`${person.email} has been removed.`); await loadCollaborators(); }
     catch (failure) { setError(failure instanceof Error ? failure.message : "Could not remove collaborator."); }
@@ -103,17 +103,17 @@ export default function TMPAccountSecurity({ embedded = false }: Props) {
 
     if (!user || user.role !== "owner") return null;
   return <section className={`tmp-security-settings${embedded ? " embedded" : ""}`}>
-    <header className="tmp-security-heading"><span className="tmp-auth-icon"><ShieldCheck size={18} /></span><div><p className="tmp-auth-eyebrow">TMP ACCOUNT / SECURITY</p><h2>Sign-in security</h2><p>{user.email} · shared across TMP Server, Mail, Cloud, and Minecraft.</p></div></header>
+    <header className="tmp-security-heading"><span className="tmp-auth-icon"><ShieldCheck size={18} /></span><div><p className="tmp-auth-eyebrow">TMP ACCOUNT / SECURITY</p><h2>Sign-in security</h2><p>{user.email} · owner sign-in across TMP Server, Mail, Cloud, and Minecraft.</p></div></header>
     <div className="tmp-security-card"><div><h3>Email two-factor authentication</h3><p>{user.mfaEmail ? "Enabled. A one-time code is required after your password at each new sign-in." : "Optional extra protection using a one-time code delivered to your account email."}</p></div>
       {!status?.mfaAvailable && <p className="tmp-security-hint">Email delivery is not configured on the host, so this option is unavailable.</p>}
       {!user.mfaEmail && status?.mfaAvailable && !challengeId && <form className="tmp-security-inline-form" onSubmit={enableMfa}><label>Password to confirm<input type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} required /></label><button className="tmp-auth-primary" disabled={busy}>{busy ? "Sending code…" : "Enable email 2FA"}<Mail size={15} /></button></form>}
       {challengeId && <form className="tmp-security-inline-form" onSubmit={verifyMfa}><label>Six-digit email code<input inputMode="numeric" autoComplete="one-time-code" value={code} onChange={event => setCode(event.target.value.replace(/\D/g, "").slice(0, 6))} required minLength={6} maxLength={6} /></label><button className="tmp-auth-primary" disabled={busy}>{busy ? "Verifying…" : "Verify and enable"}<ShieldCheck size={15} /></button></form>}
       {user.mfaEmail && <form className="tmp-security-inline-form" onSubmit={disableMfa}><label>Password to disable 2FA<input type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} required /></label><button className="tmp-auth-secondary" disabled={busy}>Disable email 2FA</button></form>}
     </div>
-    {user.role === "owner" && <section className="tmp-security-collaborators"><div className="tmp-security-section-title"><div><p className="tmp-auth-eyebrow">GLOBAL TMP ACCESS / OWNER ONLY</p><h3>Collaborators</h3><p>Viewer accounts have read-only access to the approved dashboard, Gmail mailbox content, Cloud listings/previews/downloads, and Minecraft data. Admins can perform approved operational writes. Neither role can manage account security, OAuth credentials, collaborators, or the host OS/shell.</p></div><UserRoundCog size={20} /></div>
-      <form className="tmp-security-invite-form" onSubmit={invite}><label>Email address<input type="email" value={email} onChange={event => setEmail(event.target.value)} autoComplete="email" required maxLength={254} /></label><label>TMP role<select value={role} onChange={event => setRole(event.target.value as "admin" | "viewer")}><option value="viewer">Viewer · read only</option><option value="admin">Admin · approved operational changes</option></select></label><button className="tmp-auth-primary" disabled={busy}><UserPlus size={15} /> Send invitation</button></form>
-      <div className="tmp-security-people">{users.map(person => <div className="tmp-security-person" key={person.id}><div><strong>{person.email}</strong><small>{person.role === "owner" ? "Owner · full TMP access" : `Global TMP ${person.role}`}{person.mfaEmail ? " · email 2FA" : ""}</small></div>{person.role !== "owner" && <><select aria-label={`Role for ${person.email}`} value={person.role} onChange={event => void updateRole(person, event.target.value as "admin" | "viewer")} disabled={busy}><option value="viewer">Viewer</option><option value="admin">Admin</option></select><button className="tmp-security-icon-button" type="button" title={`Remove ${person.email}`} onClick={() => void removeUser(person)} disabled={busy}><UserRoundX size={16} /></button></>}</div>)}
-        {invitations.map(invitation => <div className="tmp-security-person pending" key={invitation.id}><div><strong>{invitation.email}</strong><small>Invitation pending · TMP {invitation.role} · expires {new Date(invitation.expiresAt * 1000).toLocaleDateString()}</small></div><button className="tmp-auth-secondary" type="button" onClick={() => void revokeInvitation(invitation)} disabled={busy}>Revoke</button></div>)}
+    {user.role === "owner" && <section className="tmp-security-collaborators"><div className="tmp-security-section-title"><div><p className="tmp-auth-eyebrow">MINECRAFT COLLABORATION / OWNER ONLY</p><h3>Collaborators</h3><p>Viewer accounts can read Minecraft status, non-identifying settings, and bounded logs with player names redacted. Admins can use approved Minecraft controls and view player/plugin inventories. Collaborators cannot access the TMP dashboard, Mail, or Cloud; account security and OAuth remain owner-only.</p></div><UserRoundCog size={20} /></div>
+      <form className="tmp-security-invite-form" onSubmit={invite}><label>Email address<input type="email" value={email} onChange={event => setEmail(event.target.value)} autoComplete="email" required maxLength={254} /></label><label>Minecraft role<select value={role} onChange={event => setRole(event.target.value as "admin" | "viewer")}><option value="viewer">Viewer · Minecraft read-only</option><option value="admin">Admin · Minecraft controls</option></select></label><button className="tmp-auth-primary" disabled={busy}><UserPlus size={15} /> Send invitation</button></form>
+      <div className="tmp-security-people">{users.map(person => <div className="tmp-security-person" key={person.id}><div><strong>{person.email}</strong><small>{person.role === "owner" ? "Owner · full TMP access" : `Minecraft ${person.role}`}{person.mfaEmail ? " · email 2FA" : ""}</small></div>{person.role !== "owner" && <><select aria-label={`Minecraft role for ${person.email}`} value={person.role} onChange={event => void updateRole(person, event.target.value as "admin" | "viewer")} disabled={busy}><option value="viewer">Viewer</option><option value="admin">Admin</option></select><button className="tmp-security-icon-button" type="button" title={`Remove ${person.email}`} onClick={() => void removeUser(person)} disabled={busy}><UserRoundX size={16} /></button></>}</div>)}
+        {invitations.map(invitation => <div className="tmp-security-person pending" key={invitation.id}><div><strong>{invitation.email}</strong><small>Minecraft invitation pending · {invitation.role} · expires {new Date(invitation.expiresAt * 1000).toLocaleDateString()}</small></div><button className="tmp-auth-secondary" type="button" onClick={() => void revokeInvitation(invitation)} disabled={busy}>Revoke</button></div>)}
         {!users.length && !invitations.length && <p className="tmp-security-hint">No collaborators or pending invitations yet.</p>}
       </div>
     </section>}

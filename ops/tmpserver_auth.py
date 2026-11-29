@@ -29,26 +29,12 @@ MAX_CHALLENGE_ATTEMPTS = 3
 PASSWORD_MIN_LENGTH = 12
 PASSWORD_MAX_LENGTH = 256
 COLLABORATOR_READ_PATHS = {
-    "/api/state",
-    "/api/settings",
-    "/api/websites",
-    "/api/cloud/files",
-    "/api/cloud/download",
-    "/api/cloud/preview",
-    "/api/gmail/status",
     "/api/minecraft/overview",
     "/api/minecraft/settings",
     "/api/minecraft/logs",
 }
-ADMIN_ONLY_READ_PATHS = {"/api/logs", "/api/minecraft/plugins", "/api/minecraft/players"}
+ADMIN_ONLY_READ_PATHS = {"/api/minecraft/plugins", "/api/minecraft/players"}
 ADMIN_WRITE_PATHS = {
-    "/api/websites",
-    "/api/cloud/upload",
-    "/api/cloud/upload-chunk",
-    "/api/cloud/upload-complete",
-    "/api/cloud/upload-cancel",
-    "/api/cloud/delete",
-    "/api/cloud/folder",
     "/api/minecraft/plugins/upload",
     "/api/minecraft/plugins/delete",
     "/api/minecraft/whitelist",
@@ -57,7 +43,6 @@ ADMIN_WRITE_PATHS = {
     "/api/minecraft/backup",
     "/api/minecraft/settings",
     "/api/minecraft/players",
-    "/api/gmail/proxy/messages/send",
 }
 
 
@@ -67,20 +52,12 @@ def collaborator_role_allows(role: str, method: str, path: str) -> bool:
     if method == "GET":
         if path in COLLABORATOR_READ_PATHS:
             return True
-        if path.startswith("/api/gmail/proxy/"):
-            suffix = path.removeprefix("/api/gmail/proxy")
-            return suffix == "/labels" or suffix == "/messages" or bool(
-                re.fullmatch(r"/messages/(?!send(?:/|$))[A-Za-z0-9_-]{1,256}(?:/attachments/[A-Za-z0-9_-]{1,256})?", suffix)
-            )
         return role == "admin" and path in ADMIN_ONLY_READ_PATHS
     if method != "POST" or role != "admin":
         return False
     if path in ADMIN_WRITE_PATHS:
         return True
-    return bool(
-        re.fullmatch(r"/api/websites/[a-z0-9-]+/(?:deploy|lifecycle|delete)", path)
-        or re.fullmatch(r"/api/gmail/proxy/messages/[A-Za-z0-9_-]{1,256}/modify", path)
-    )
+    return False
 
 
 def _now() -> int:
