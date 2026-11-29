@@ -2,7 +2,7 @@
 
 This updater checks the host's public IPv4 at boot and every five minutes. It updates only the existing DNS-only Cloudflare A record for `play.tmpserver.com`, and only when the address changes. It will not create a record, change other hostnames, alter the proxy/TTL settings, or touch Minecraft data. It refuses to run if the expected record is missing, ambiguous, or proxied. The token is stored on the Linux host in a dedicated root-only file; never commit it or paste it into chat. This does not read or modify `/etc/tmpserver/host-agent.env`.
 
-The Cloudflare API token should be scoped to the `tmpserver.com` zone only, with `Zone:Zone:Read`, `Zone:DNS:Read`, and `Zone:DNS:Edit`. Do not use the account Global API Key. Keep `play.tmpserver.com` **DNS-only**: Cloudflare's normal HTTP proxy does not proxy Minecraft Bedrock traffic.
+The Cloudflare API token should be scoped to the `tmpserver.com` zone only, with `Zone:Zone:Read` and `Zone:DNS:Edit`. Cloudflare's DNS Edit permission includes read/list access, so a separate DNS Read permission is unnecessary. Do not use the account Global API Key. Keep `play.tmpserver.com` **DNS-only**: Cloudflare's normal HTTP proxy does not proxy Minecraft Bedrock traffic.
 
 ## Install on the Linux host
 
