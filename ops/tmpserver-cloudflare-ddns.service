@@ -1,0 +1,19 @@
+[Unit]
+Description=Update play.tmpserver.com public IPv4 in Cloudflare
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/tmpserver/cloudflare-ddns.env
+ExecStart=/usr/bin/python3 /usr/local/sbin/tmpserver-cloudflare-ddns.py
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true

@@ -1,0 +1,12 @@
+[Unit]
+Description=Check play.tmpserver.com public IPv4 every five minutes
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=5min
+RandomizedDelaySec=20s
+Persistent=true
+Unit=tmpserver-cloudflare-ddns.service
+
+[Install]
+WantedBy=timers.target
