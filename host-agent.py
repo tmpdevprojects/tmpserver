@@ -1,23 +1,32 @@
 #!/usr/bin/env python3
 import json
+import base64
 import cgi
+import email
+import html
 import io
 import mimetypes
 import os
 import re
+import smtplib
 import stat
 import shlex
 import shutil
+import ssl
 import subprocess
 import time
 import tempfile
 import zipfile
 import selectors
+from email.message import EmailMessage
 from collections import deque
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from ops import tmpserver_auth
+from ops import tmpserver_redaction
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("TMP_AGENT_PORT", "8787"))
@@ -29,7 +38,9 @@ ALLOWED_ORIGINS = {
     for origin in os.environ.get("ALLOWED_ORIGIN", "https://thekingofcode7712.github.io").split(",")
     if origin.strip()
 }
-ALLOWED_ORIGINS.update({"https://tmpserver.com", "https://www.tmpserver.com", "https://mail.tmpserver.com", "https://cloud.tmpserver.com"})
+ALLOWED_ORIGINS.update({"https://tmpserver.com", "https://www.tmpserver.com", "https://mail.tmpserver.com", "https://cloud.tmpserver.com", "https://minecraft.tmpserver.com"})
+AUTH_COOKIE_NAME = "tmpserver_session"
+AUTH_COOKIE_DOMAIN = ".tmpserver.com"
 PUBLIC_HOSTNAME = os.environ.get("PUBLIC_HOSTNAME", "140.238.70.11")
 STARTED = time.time()
 NETWORK_SAMPLE = None
@@ -270,23 +281,110 @@ def network_state():
     return {"interface": interface, "linkMbps": link_mbps, "sampleSeconds": round(elapsed, 1), **current, "rxBytesPerSecond": round(rx_rate, 1), "txBytesPerSecond": round(tx_rate, 1), "rxPacketsPerSecond": round(rx_packets_rate, 1), "txPacketsPerSecond": round(tx_packets_rate, 1)}
 
 
-def auth_user(handler):
-    header = handler.headers.get("Authorization", "")
-    if not header.startswith("Bearer "):
+def request_session_token(handler):
+    try:
+        cookie = SimpleCookie()
+        cookie.load(handler.headers.get("Cookie", ""))
+        morsel = cookie.get(AUTH_COOKIE_NAME)
+        return morsel.value if morsel else None
+    except Exception:
         return None
-    token = header[7:].strip()
-    if not token:
+
+
+def supabase_user_for_token(token):
+    if not isinstance(token, str) or not token or len(token) > 8192:
         return None
     request = Request(f"{SUPABASE_URL}/auth/v1/user", headers={"apikey": SUPABASE_ANON_KEY, "Authorization": f"Bearer {token}"})
     try:
         with urlopen(request, timeout=8) as response:
             user = json.loads(response.read())
-    except (HTTPError, URLError, TimeoutError, json.JSONDecodeError):
+    except (HTTPError, URLError, TimeoutError, json.JSONDecodeError, OSError):
         return None
-    email = str(user.get("email", "")).strip().lower()
-    if OWNER_EMAIL and email == OWNER_EMAIL:
+    email = str(user.get("email", "")).strip().casefold()
+    return user if email else None
+
+
+def auth_user(handler):
+    """Authorize a shared session using the narrowest route policy."""
+    try:
+        user = tmpserver_auth.session_user(request_session_token(handler))
+    except Exception:
+        return None
+    if not user:
+        return None
+    path = urlparse(handler.path).path
+    if owner_user(user) or tmpserver_auth.collaborator_role_allows(user.get("role", ""), handler.command, path):
         return user
     return None
+
+
+def minecraft_admin_user(user):
+    return bool(user and (owner_user(user) or user.get("role") == "admin"))
+
+
+def send_tmp_auth_email(recipient, subject, text_body, html_body=None):
+    host = os.environ.get("TMP_AUTH_SMTP_HOST", "").strip()
+    username = os.environ.get("TMP_AUTH_SMTP_USER", "").strip()
+    password = os.environ.get("TMP_AUTH_SMTP_PASSWORD", "")
+    sender = os.environ.get("TMP_AUTH_SMTP_FROM", username).strip()
+    mode = os.environ.get("TMP_AUTH_SMTP_SECURITY", "starttls").strip().lower()
+    try:
+        port = int(os.environ.get("TMP_AUTH_SMTP_PORT", "465" if mode == "ssl" else "587"))
+    except ValueError:
+        raise RuntimeError("Secure email delivery is unavailable.") from None
+    if not host or not username or not password or not sender or mode not in {"ssl", "starttls"} or not 1 <= port <= 65535:
+        raise RuntimeError("Secure email delivery is unavailable.")
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = sender
+    message["To"] = recipient
+    message.set_content(text_body)
+    if html_body:
+        message.add_alternative(html_body, subtype="html")
+    try:
+        context = ssl.create_default_context()
+        if mode == "ssl":
+            with smtplib.SMTP_SSL(host, port, timeout=15, context=context) as smtp:
+                smtp.login(username, password)
+                smtp.send_message(message)
+        else:
+            with smtplib.SMTP(host, port, timeout=15) as smtp:
+                smtp.ehlo()
+                smtp.starttls(context=context)
+                smtp.ehlo()
+                smtp.login(username, password)
+                smtp.send_message(message)
+    except Exception:
+        raise RuntimeError("Secure email delivery is unavailable.") from None
+
+
+def tmp_auth_email_configured():
+    host = os.environ.get("TMP_AUTH_SMTP_HOST", "").strip()
+    username = os.environ.get("TMP_AUTH_SMTP_USER", "").strip()
+    password = os.environ.get("TMP_AUTH_SMTP_PASSWORD", "")
+    sender = os.environ.get("TMP_AUTH_SMTP_FROM", username).strip()
+    mode = os.environ.get("TMP_AUTH_SMTP_SECURITY", "starttls").strip().lower()
+    try:
+        port = int(os.environ.get("TMP_AUTH_SMTP_PORT", "465" if mode == "ssl" else "587"))
+    except ValueError:
+        return False
+    return bool(host and username and password and sender and mode in {"ssl", "starttls"} and 1 <= port <= 65535)
+
+
+def send_auth_code(recipient, code, purpose):
+    label = "TMP Server sign-in" if purpose == "login" else "TMP Server account recovery" if purpose == "recovery" else "TMP Server email verification"
+    safe_label = html.escape(label)
+    body = f"Your {label} code is {code}. It expires in 5 minutes. If you did not request it, ignore this message."
+    html_body = f'<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;padding:24px;color:#182230"><p style="letter-spacing:.12em;font-size:12px;color:#527b68">TMP SERVER / SECURITY</p><h1 style="font-size:22px">{safe_label}</h1><p>Enter this code to continue:</p><p style="font:700 30px monospace;letter-spacing:.18em;padding:16px;background:#f3f6f4;border-radius:12px">{code}</p><p style="color:#64748b">The code expires in 5 minutes and can be used once. If you did not request it, ignore this message.</p></div>'
+    send_tmp_auth_email(recipient, label, body, html_body)
+
+
+def send_invitation_email(recipient, role, token):
+    link = f"https://minecraft.tmpserver.com/?invite={token}"
+    safe_role = html.escape(role.title())
+    text = f"You have been invited to TMP Server as a global {role.title()} collaborator. This role applies across tmpserver.com, mail.tmpserver.com, cloud.tmpserver.com, and minecraft.tmpserver.com. Open this one-time link within 7 days to create your password: {link}"
+    markup = f'<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;padding:24px;color:#182230"><p style="letter-spacing:.12em;font-size:12px;color:#527b68">TMP SERVER / COLLABORATOR ACCESS</p><h1 style="font-size:22px">Global TMP {safe_role} invitation</h1><p>Set a password to accept this invitation. This link expires in 7 days and can be used once.</p><p><a href="{html.escape(link, quote=True)}">Accept invitation</a></p></div>'
+    send_tmp_auth_email(recipient, "TMP Server collaborator invitation", text, markup)
 
 
 GMAIL_SCOPES = {
@@ -505,6 +603,99 @@ def gmail_refresh_token(refresh_token, config, scopes):
     if not isinstance(access_token, str) or not access_token or type(expires_in) is not int or expires_in <= 0:
         raise GmailProviderError("Google could not refresh Gmail access.")
     return access_token, expires_in
+
+
+def gmail_proxy_request(user, method, suffix, query_string="", body=None):
+    """Call only the supported Gmail API surface without returning OAuth tokens to collaborators."""
+    if not isinstance(suffix, str) or not re.fullmatch(
+        r"/(?:labels|messages|messages/send|messages/[A-Za-z0-9_-]{1,256}(?:/attachments/[A-Za-z0-9_-]{1,256}|/modify)?)",
+        suffix,
+    ):
+        return 404, {"error": "Gmail route not found."}
+    if method == "POST":
+        if suffix == "/messages/send":
+            if not isinstance(body, dict) or set(body) - {"raw", "threadId"} or not isinstance(body.get("raw"), str):
+                return 400, {"error": "Only a single-message Gmail send request is supported."}
+            raw_message = body["raw"]
+            if len(raw_message) > 90000 or not re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", raw_message):
+                return 400, {"error": "The Gmail message is invalid or too large."}
+            try:
+                message_bytes = base64.urlsafe_b64decode(raw_message + "=" * (-len(raw_message) % 4))
+                parsed_message = email.message_from_bytes(message_bytes)
+                recipients = email.utils.getaddresses(parsed_message.get_all("To", []))
+                if len([address for _, address in recipients if address]) != 1 or parsed_message.get("Bcc") or parsed_message.get("Cc"):
+                    return 400, {"error": "Gmail send supports exactly one To recipient and no Cc or Bcc recipients."}
+            except (ValueError, TypeError):
+                return 400, {"error": "The Gmail message is invalid."}
+            if "threadId" in body and (not isinstance(body["threadId"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", body["threadId"])):
+                return 400, {"error": "The Gmail thread identifier is invalid."}
+        elif suffix.endswith("/modify"):
+            if not isinstance(body, dict) or set(body) not in ({"addLabelIds"}, {"removeLabelIds"}):
+                return 400, {"error": "Only Gmail starring is supported for message updates."}
+            key = next(iter(body))
+            if body[key] != ["STARRED"]:
+                return 400, {"error": "Only the Gmail star action is supported."}
+        else:
+            return 403, {"error": "This Gmail action is not available."}
+    elif method == "GET":
+        if suffix.endswith("/modify") or suffix == "/messages/send":
+            return 404, {"error": "Gmail route not found."}
+    else:
+        return 405, {"error": "Gmail method not allowed."}
+
+    allowed_query = {"maxResults", "labelIds", "q", "pageToken", "includeSpamTrash", "format"}
+    params = parse_qsl(query_string, keep_blank_values=True, max_num_fields=40)
+    if any(key not in allowed_query or len(value) > 2048 for key, value in params):
+        return 400, {"error": "Unsupported Gmail query parameter."}
+    if any(key in {"maxResults", "includeSpamTrash", "format"} for key, _ in params):
+        for key, value in params:
+            if key == "maxResults" and not re.fullmatch(r"[1-9][0-9]{0,2}", value):
+                return 400, {"error": "Invalid Gmail page size."}
+            if key == "includeSpamTrash" and value not in {"true", "false"}:
+                return 400, {"error": "Invalid Gmail mailbox option."}
+            if key == "format" and value not in {"full", "metadata", "minimal"}:
+                return 400, {"error": "Invalid Gmail message format."}
+    query = urlencode(params, doseq=True)
+    config = gmail_config()
+    if not config:
+        return 503, {"error": "Gmail OAuth is not configured on this host."}
+    try:
+        saved = gmail_read_token()
+        if not saved or saved["email"].strip().casefold() != OWNER_EMAIL:
+            return 409, {"error": "Gmail is not connected to the configured owner account."}
+        access_token, _ = gmail_refresh_token(saved["refresh_token"], config, saved["scopes"])
+    except GmailStorageError:
+        return 503, {"error": "Gmail connection storage is unavailable or has unsafe permissions."}
+    except GmailProviderError:
+        return 502, {"error": "Google could not refresh Gmail access."}
+    url = "https://gmail.googleapis.com/gmail/v1/users/me" + suffix + (f"?{query}" if query else "")
+    headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
+    data = None
+    if body is not None:
+        data = json_bytes(body)
+        headers["Content-Type"] = "application/json"
+    try:
+        request = Request(url, data=data, headers=headers, method=method)
+        with urlopen(request, timeout=20) as response:
+            raw = response.read(10 * 1024 * 1024 + 1)
+            status = response.status
+    except HTTPError as error:
+        status = error.code
+        try:
+            raw = error.read(10 * 1024 * 1024 + 1)
+        except OSError:
+            raw = b"{}"
+    except (URLError, TimeoutError, OSError):
+        return 502, {"error": "Gmail could not complete the mailbox request."}
+    if len(raw) > 10 * 1024 * 1024:
+        return 502, {"error": "Gmail response exceeded the 10 MiB limit."}
+    try:
+        payload = json.loads(raw or b"{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return 502, {"error": "Gmail returned an invalid mailbox response."}
+    if not isinstance(payload, (dict, list)):
+        return 502, {"error": "Gmail returned an invalid mailbox response."}
+    return status, payload
 
 
 def host_state():
@@ -874,9 +1065,27 @@ def reload_caddy(sites):
     except (OSError, subprocess.SubprocessError) as error:
         return False, str(error)
 def owner_user(user):
-    return bool(user and str(user.get("email", "")).strip().lower() == OWNER_EMAIL)
+    return bool(user and user.get("role") == "owner" and str(user.get("email", "")).strip().casefold() == OWNER_EMAIL)
+
+
+def minecraft_compose_value(text, key):
+    match = re.search(rf"(?m)^[ \t]*{re.escape(key)}[ \t]*:[ \t]*(.*?)\s*$", text)
+    if not match:
+        return None
+    value = match.group(1).strip()
+    if value.startswith('"') and value.endswith('"'):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value[1:-1]
+    if value.startswith("'") and value.endswith("'"):
+        return value[1:-1].replace("''", "'")
+    return value.split(" #", 1)[0].strip()
+
+
 def minecraft_settings():
-    values = {"viewDistance": 0, "simulationDistance": 0, "maxPlayers": 0, "whitelist": False}
+    values = {"viewDistance": 0, "simulationDistance": 0, "maxPlayers": 0, "whitelist": False, "whitelistEnabled": False,
+              "type": "unknown", "version": "unknown", "memory": "unknown", "motd": "", "whitelistedPlayers": [], "ops": []}
     try:
         with open(COMPOSE_FILE, "r", encoding="utf-8") as file:
             text = file.read()
@@ -885,31 +1094,115 @@ def minecraft_settings():
             match = re.search(pattern, text)
             if match:
                 values[key] = int(match.group(2))
-        values["whitelist"] = bool(re.search(r"(?mi)^[ \t]*ENABLE_WHITELIST[ \t]*:[ \t]*(?P<quote>['\"]?)true(?P=quote)[ \t]*(?:#.*)?$", text))
-    except (OSError, ValueError):
+        enabled = str(minecraft_compose_value(text, "ENABLE_WHITELIST") or "false").strip().strip('"').strip("'").casefold() == "true"
+        values["whitelist"] = enabled
+        values["whitelistEnabled"] = enabled
+        for field, env_key in (("type", "TYPE"), ("version", "VERSION"), ("memory", "MEMORY"), ("motd", "MOTD")):
+            parsed = minecraft_compose_value(text, env_key)
+            if parsed is not None:
+                values[field] = parsed
+        for field, env_key in (("whitelistedPlayers", "WHITELIST"), ("ops", "OPS")):
+            parsed = minecraft_compose_value(text, env_key)
+            if parsed:
+                values[field] = [entry.strip() for entry in str(parsed).split(",") if entry.strip()]
+    except (OSError, ValueError, TypeError):
         pass
     return values
+
+
+def minecraft_player_state():
+    result = {"online": [], "whitelisted": [], "operators": [], "available": False}
+    code, output, _ = run(["docker", "exec", "tmpserver-minecraft", "rcon-cli", "list"], timeout=10)
+    if code == 0:
+        result["available"] = True
+        match = re.search(r"online:\s*(.*)$", output, re.IGNORECASE)
+        if match and match.group(1).strip():
+            result["online"] = [name.strip() for name in match.group(1).split(",") if USERNAME_RE.fullmatch(name.strip())]
+    for field, filename in (("whitelisted", "whitelist.json"), ("operators", "ops.json")):
+        path = os.path.join(MINECRAFT_DATA_ROOT, filename)
+        try:
+            with open(path, "r", encoding="utf-8") as file:
+                entries = json.load(file)
+            result[field] = sorted({str(item.get("name", "")).strip() for item in entries if isinstance(item, dict) and USERNAME_RE.fullmatch(str(item.get("name", "")).strip())})
+        except (OSError, json.JSONDecodeError, TypeError):
+            result[field] = []
+    return result
+
+
+def minecraft_known_player_names():
+    names = set()
+    for filename in ("usercache.json", "whitelist.json", "ops.json"):
+        try:
+            with open(os.path.join(MINECRAFT_DATA_ROOT, filename), "r", encoding="utf-8") as file:
+                records = json.load(file)
+        except (OSError, json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(records, list):
+            continue
+        for item in records:
+            if isinstance(item, dict):
+                name = str(item.get("name", "")).strip()
+                if USERNAME_RE.fullmatch(name):
+                    names.add(name)
+    return names
+
+
+def minecraft_overview():
+    code, output, _ = run(["docker", "inspect", "--format", "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}unknown{{end}}", "tmpserver-minecraft"], timeout=10)
+    state, health = (output.split("|", 1) + ["unknown"])[:2] if code == 0 and output else ("not-found", "unknown")
+    players = minecraft_player_state()
+    public_host = os.environ.get("MINECRAFT_PUBLIC_HOSTNAME", "play.tmpserver.com").strip() or "play.tmpserver.com"
+    return {"container": state, "health": health, "onlinePlayers": players["online"], "onlineCount": len(players["online"]),
+            "maxPlayers": minecraft_settings().get("maxPlayers", 0), "javaHost": public_host, "javaPort": 25565,
+            "bedrockHost": public_host, "bedrockPort": 19132, "bedrockTransport": "Geyser · TCP + UDP", "playersAvailable": players["available"]}
+
+
+def minecraft_log_tail():
+    code, output, truncated, _ = run_bounded_stdout(["docker", "logs", "--tail", "200", "tmpserver-minecraft"], timeout=10, max_bytes=MAX_LOG_TOTAL_BYTES)
+    if code != 0 and not output:
+        raise OSError("Minecraft logs are unavailable while the container is stopped or inaccessible.")
+    return {"lines": output.splitlines()[-200:], "truncated": truncated, "limit": 200}
+
+
 def update_minecraft_settings(payload):
-    try:
-        view_distance = int(payload.get("viewDistance"))
-        simulation_distance = int(payload.get("simulationDistance"))
-        max_players = int(payload.get("maxPlayers"))
-    except (TypeError, ValueError):
-        raise ValueError("Minecraft settings must be whole numbers.")
-    if not 2 <= view_distance <= 32:
-        raise ValueError("View distance must be between 2 and 32 chunks.")
-    if not 2 <= simulation_distance <= 32:
-        raise ValueError("Simulation distance must be between 2 and 32 chunks.")
-    if not 1 <= max_players <= 1000:
-        raise ValueError("Max players must be between 1 and 1000.")
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError("Provide at least one supported Minecraft setting.")
+    fields = {
+        "viewDistance": ("VIEW_DISTANCE", lambda value: str(int(value)) if 2 <= int(value) <= 32 else None),
+        "simulationDistance": ("SIMULATION_DISTANCE", lambda value: str(int(value)) if 2 <= int(value) <= 32 else None),
+        "maxPlayers": ("MAX_PLAYERS", lambda value: str(int(value)) if 1 <= int(value) <= 1000 else None),
+        "whitelistEnabled": ("ENABLE_WHITELIST", lambda value: "true" if value is True else "false" if value is False else None),
+        "type": ("TYPE", lambda value: str(value).upper() if str(value).upper() in {"PAPER", "PURPUR", "SPIGOT", "VANILLA", "FABRIC", "FORGE", "NEOFORGE"} else None),
+        "version": ("VERSION", lambda value: str(value).upper() if re.fullmatch(r"(?i)(?:LATEST|SNAPSHOT|[0-9]+(?:\.[0-9A-Za-z_-]+){1,4})", str(value)) else None),
+        "memory": ("MEMORY", lambda value: str(value).upper() if re.fullmatch(r"(?i)[0-9]{1,4}[MG]", str(value)) and 512 <= int(str(value)[:-1]) * (1024 if str(value).upper().endswith("G") else 1) <= 6144 else None),
+        "motd": ("MOTD", lambda value: str(value) if isinstance(value, str) and 1 <= len(value) <= 160 and not any(ord(char) < 32 or ord(char) == 127 for char in value) else None),
+    }
+    validated = {}
+    for key, value in payload.items():
+        if key in {"whitelist", "whitelistedPlayers", "ops"}:
+            env_key = "WHITELIST" if key in {"whitelist", "whitelistedPlayers"} else "OPS"
+            values = value if isinstance(value, list) else str(value).split(",")
+            if len(values) > 100 or any(not isinstance(item, str) or not USERNAME_RE.fullmatch(item.strip()) for item in values):
+                raise ValueError("Player lists must contain up to 100 valid Minecraft usernames.")
+            validated[env_key] = ",".join(dict.fromkeys(item.strip() for item in values))
+            continue
+        if key not in fields:
+            raise ValueError(f"Unsupported Minecraft setting: {key}.")
+        env_key, validator = fields[key]
+        try:
+            converted = validator(value)
+        except (TypeError, ValueError, OverflowError):
+            converted = None
+        if converted is None:
+            raise ValueError(f"The supplied value for {key} is not supported.")
+        validated[env_key] = converted
     with open(COMPOSE_FILE, "r", encoding="utf-8") as file:
         text = file.read()
-    replacements = [("VIEW_DISTANCE", view_distance), ("SIMULATION_DISTANCE", simulation_distance), ("MAX_PLAYERS", max_players)]
-    for setting, value in replacements:
-        pattern = rf"(?m)^([ \t]*{setting}[ \t]*:[ \t]*)(?P<quote>['\"]?)(\d+)(?P=quote)([ \t]*(?:#.*)?)$"
-        text, count = re.subn(pattern, lambda match: f"{match.group(1)}{match.group('quote')}{value}{match.group('quote')}{match.group(4)}", text, count=1)
+    for setting, value in validated.items():
+        pattern = rf"(?m)^([ \t]*{re.escape(setting)}[ \t]*:[ \t]*)(.*?)([ \t]*(?:#.*)?)$"
+        text, count = re.subn(pattern, lambda match, replacement=json.dumps(value, ensure_ascii=False): f"{match.group(1)}{replacement}{match.group(3)}", text, count=1)
         if count != 1:
-            raise ValueError("Minecraft compose file is missing a supported setting.")
+            raise ValueError(f"Minecraft Compose is missing the supported {setting} setting; no changes were made.")
     backup_path = f"{COMPOSE_FILE}.settings.bak"
     shutil.copy2(COMPOSE_FILE, backup_path)
     with open(COMPOSE_FILE, "w", encoding="utf-8") as file:
@@ -990,16 +1283,21 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return
 
-    def send_json(self, status, payload):
+    def send_json(self, status, payload, extra_headers=None):
         body = json_bytes(payload)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", self.cors_origin())
-        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        origin = self.cors_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Credentials", "true")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Vary", "Origin")
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -1010,7 +1308,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(size))
         self.send_header("Content-Disposition", f'attachment; filename="{os.path.basename(path)}"')
-        self.send_header("Access-Control-Allow-Origin", self.cors_origin())
+        origin = self.cors_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Credentials", "true")
         self.send_header("Vary", "Origin")
         self.end_headers()
         with open(path, "rb") as file:
@@ -1024,7 +1325,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Disposition", "attachment")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Access-Control-Allow-Origin", self.cors_origin())
+        origin = self.cors_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Credentials", "true")
         self.send_header("Vary", "Origin")
         self.end_headers()
         with open(path, "rb") as file:
@@ -1038,24 +1342,137 @@ class Handler(BaseHTTPRequestHandler):
 
     def cors_origin(self):
         origin = self.headers.get("Origin", "").rstrip("/")
-        return origin if origin in ALLOWED_ORIGINS else "https://tmpserver.com"
+        return origin if origin in ALLOWED_ORIGINS else ""
 
     def do_OPTIONS(self):
+        origin = self.headers.get("Origin", "")
+        if origin not in ALLOWED_ORIGINS:
+            self.send_response(403)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
         if urlparse(self.path).path == "/api/gmail/oauth/exchange":
             gmail_diagnostic("exchange preflight received")
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", self.cors_origin())
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Credentials", "true")
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Vary", "Origin")
         self.end_headers()
 
+    def auth_body(self, maximum=8192):
+        if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+            raise ValueError("Authentication requests must use JSON.")
+        try:
+            length = int(self.headers.get("Content-Length", "-1"))
+        except ValueError:
+            raise ValueError("Invalid authentication request.") from None
+        if not 1 <= length <= maximum:
+            raise ValueError("Invalid authentication request size.")
+        raw = self.rfile.read(length)
+        payload = json.loads(raw)
+        if len(raw) != length or not isinstance(payload, dict):
+            raise ValueError("Authentication request must be a JSON object.")
+        return payload
+
+    def auth_cookie_headers(self, token):
+        return {"Set-Cookie": f"{AUTH_COOKIE_NAME}={token}; Max-Age={tmpserver_auth.SESSION_TTL_SECONDS}; Domain={AUTH_COOKIE_DOMAIN}; Path=/; Secure; HttpOnly; SameSite=Strict"}
+
+    def clear_auth_cookie_headers(self):
+        return {"Set-Cookie": f"{AUTH_COOKIE_NAME}=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Domain={AUTH_COOKIE_DOMAIN}; Path=/; Secure; HttpOnly; SameSite=Strict"}
+
+    def cookie_user(self):
+        try:
+            return tmpserver_auth.session_user(request_session_token(self))
+        except Exception:
+            return None
+
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/api/auth/status":
+            try:
+                status = tmpserver_auth.status(OWNER_EMAIL)
+                status["mfaAvailable"] = tmp_auth_email_configured()
+                self.send_json(200, status)
+            except Exception:
+                self.send_json(503, {"error": "TMP account security storage is unavailable."})
+            return
+        if parsed.path == "/api/auth/session":
+            user = self.cookie_user()
+            if not user:
+                self.send_json(401, {"error": "Sign in is required."})
+                return
+            self.send_json(200, {"user": user})
+            return
+        if parsed.path in {"/api/auth/invitations", "/api/auth/users"}:
+            user = self.cookie_user()
+            if not owner_user(user):
+                self.send_json(403, {"error": "Owner access is required."})
+                return
+            try:
+                payload = {"invitations": tmpserver_auth.list_invitations()} if parsed.path.endswith("invitations") else {"users": tmpserver_auth.list_users()}
+                self.send_json(200, payload)
+            except Exception:
+                self.send_json(503, {"error": "Collaborator records are unavailable."})
+            return
+        if parsed.path == "/api/minecraft/overview":
+            user = auth_user(self)
+            if not user:
+                self.send_json(401, {"error": "Minecraft access is required."})
+                return
+            try:
+                overview = minecraft_overview()
+                if user.get("role") == "viewer":
+                    overview["onlinePlayers"] = []
+                self.send_json(200, overview)
+            except (OSError, subprocess.SubprocessError) as error:
+                self.send_json(503, {"error": f"Minecraft status is unavailable: {str(error)[:180]}"})
+            return
+        if parsed.path == "/api/minecraft/settings":
+            user = auth_user(self)
+            if not user:
+                self.send_json(401, {"error": "Minecraft access is required."})
+                return
+            settings = minecraft_settings()
+            if user.get("role") == "viewer":
+                settings["whitelistedPlayers"] = []
+                settings["ops"] = []
+                settings["playerNamesRedacted"] = True
+            self.send_json(200, {"settings": settings})
+            return
+        if parsed.path == "/api/minecraft/players":
+            if not auth_user(self):
+                self.send_json(401, {"error": "Minecraft access is required."})
+                return
+            self.send_json(200, minecraft_player_state())
+            return
+        if parsed.path == "/api/minecraft/logs":
+            user = auth_user(self)
+            if not user:
+                self.send_json(401, {"error": "Minecraft access is required."})
+                return
+            try:
+                logs = minecraft_log_tail()
+                if user.get("role") == "viewer":
+                    logs["lines"] = tmpserver_redaction.redact_minecraft_logs(logs["lines"], minecraft_known_player_names())
+                self.send_json(200, logs)
+            except (OSError, subprocess.SubprocessError, TimeoutError) as error:
+                self.send_json(503, {"error": f"Minecraft logs are unavailable: {str(error)[:180]}"})
+            return
+        if parsed.path.startswith("/api/gmail/proxy/"):
+            user = auth_user(self)
+            if not user:
+                self.send_json(401, {"error": "Authenticated TMP session with mailbox access required."})
+                return
+            suffix = parsed.path.removeprefix("/api/gmail/proxy")
+            status, payload = gmail_proxy_request(user, "GET", suffix, parsed.query)
+            self.send_json(status, payload)
+            return
         if parsed.path == "/api/gmail/status":
             user = auth_user(self)
-            if not user or not owner_user(user):
-                self.send_json(401, {"error": "authenticated owner session required"})
+            if not user:
+                self.send_json(401, {"error": "Authenticated TMP session required."})
                 return
             config = gmail_config()
             if not config:
@@ -1066,20 +1483,24 @@ class Handler(BaseHTTPRequestHandler):
             except GmailStorageError:
                 self.send_json(503, {"error": "Gmail connection storage is unavailable or has unsafe permissions."})
                 return
-            owner_email = str(user.get("email", "")).strip().casefold()
-            mailbox_matches_owner = bool(saved and saved["email"].strip().casefold() == owner_email)
+            mailbox_owner_email = OWNER_EMAIL.strip().casefold()
+            mailbox_matches_owner = bool(
+                saved
+                and mailbox_owner_email
+                and saved["email"].strip().casefold() == mailbox_owner_email
+            )
             result = {"configured": True, "connected": mailbox_matches_owner}
             if saved:
                 result["email"] = saved["email"]
                 if not mailbox_matches_owner:
-                    result["error"] = "The stored Google account does not match the authenticated owner."
+                    result["error"] = "The stored Google account does not match the configured owner."
             self.send_json(200, result)
             return
         if parsed.path == "/api/minecraft/plugins":
             if not auth_user(self):
                 self.send_json(401, {"error": "authenticated owner session required"})
                 return
-            self.send_json(200, {"plugins": plugin_files(), "pluginsPath": MINECRAFT_PLUGINS_ROOT})
+            self.send_json(200, {"plugins": plugin_files()})
             return
         if parsed.path == "/api/logs":
             if not auth_user(self):
@@ -1173,12 +1594,226 @@ class Handler(BaseHTTPRequestHandler):
             backup_path = os.path.join(CLOUD_ROOT, "minecraft-latest.tar.gz")
             cloud_available = bool(admin["externalStorage"].get("cloudStorageAvailable"))
             backup_stat = os.stat(backup_path) if cloud_available and os.path.isfile(backup_path) else None
-            self.send_json(200, {"host": host_state()["host"], "minecraft": minecraft_settings(), "agent": {"status": "connected", "uptimeSeconds": round(time.time() - STARTED)}, "backup": {"present": bool(backup_stat), "bytes": backup_stat.st_size if backup_stat else 0, "modified": int(backup_stat.st_mtime) if backup_stat else 0}, "permissions": {"owner": owner_user(user)}, "admin": admin})
+            minecraft = minecraft_settings()
+            if user.get("role") == "viewer":
+                minecraft = tmpserver_redaction.redact_minecraft_settings(minecraft)
+            snapshot = {"host": host_state()["host"], "minecraft": minecraft, "agent": {"status": "connected", "uptimeSeconds": round(time.time() - STARTED)}, "backup": {"present": bool(backup_stat), "bytes": backup_stat.st_size if backup_stat else 0, "modified": int(backup_stat.st_mtime) if backup_stat else 0}, "permissions": {"owner": owner_user(user)}, "admin": admin}
+            self.send_json(200, snapshot)
             return
         self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
         parsed = urlparse(self.path)
+        origin = self.headers.get("Origin", "")
+        if origin not in ALLOWED_ORIGINS:
+            self.send_json(403, {"error": "Request origin is not allowed."})
+            return
+        if parsed.path.startswith("/api/auth/"):
+            if self.headers.get("X-Requested-With") != "XmlHttpRequest":
+                self.send_json(400, {"error": "Authentication request is invalid."})
+                return
+            try:
+                payload = self.auth_body()
+            except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+                self.send_json(400, {"error": "Authentication request is invalid."})
+                return
+            try:
+                if parsed.path == "/api/auth/login":
+                    email = str(payload.get("email", "")).strip().casefold()
+                    password = payload.get("password")
+                    if not email or len(email) > 254 or not isinstance(password, str) or len(password) > tmpserver_auth.PASSWORD_MAX_LENGTH:
+                        self.send_json(401, {"error": "Sign-in failed or is temporarily unavailable."})
+                        return
+                    result = tmpserver_auth.authenticate_password(email, password, self.client_address[0])
+                    if not result.get("ok"):
+                        self.send_json(401, {"error": "Sign-in failed or is temporarily unavailable. After three failed attempts, sign-in is locked for one hour."})
+                        return
+                    if result.get("mfaRequired"):
+                        try:
+                            send_auth_code(email, result["code"], "login")
+                        except RuntimeError:
+                            self.send_json(503, {"error": "Email verification could not be sent. Sign-in was not completed."})
+                            return
+                        self.send_json(200, {"mfaRequired": True, "challengeId": result["challengeId"], "message": "A one-time code was sent to your email."})
+                        return
+                    self.send_json(200, {"mfaRequired": False, "user": result["user"]}, self.auth_cookie_headers(result["token"]))
+                    return
+                if parsed.path == "/api/auth/login/verify":
+                    result = tmpserver_auth.verify_login_challenge(str(payload.get("challengeId", "")), str(payload.get("code", "")), self.client_address[0])
+                    if not result:
+                        self.send_json(401, {"error": "The code is invalid, expired, or sign-in is temporarily unavailable."})
+                        return
+                    self.send_json(200, {"user": result["user"]}, self.auth_cookie_headers(result["token"]))
+                    return
+                if parsed.path == "/api/auth/logout":
+                    tmpserver_auth.revoke_session(request_session_token(self))
+                    self.send_json(200, {"ok": True}, self.clear_auth_cookie_headers())
+                    return
+                if parsed.path == "/api/auth/bootstrap":
+                    status = tmpserver_auth.status(OWNER_EMAIL)
+                    header = self.headers.get("Authorization", "")
+                    verified = supabase_user_for_token(header[7:].strip()) if header.startswith("Bearer ") else None
+                    if status["initialized"] or not verified or not OWNER_EMAIL or str(verified.get("email", "")).strip().casefold() != OWNER_EMAIL:
+                        self.send_json(403, {"error": "Owner password setup is unavailable or the verified owner identity did not match."})
+                        return
+                    user = tmpserver_auth.bootstrap_owner(OWNER_EMAIL, verified["email"], payload.get("password"))
+                    if not user:
+                        self.send_json(409, {"error": "The one-time owner setup has already been completed."})
+                        return
+                    token = tmpserver_auth.create_session_for_user(user["id"])
+                    if not token:
+                        self.send_json(503, {"error": "The account was created but a secure session could not be started."})
+                        return
+                    self.send_json(200, {"user": user}, self.auth_cookie_headers(token))
+                    return
+                if parsed.path == "/api/auth/recovery/owner":
+                    header = self.headers.get("Authorization", "")
+                    verified = supabase_user_for_token(header[7:].strip()) if header.startswith("Bearer ") else None
+                    if not verified or not OWNER_EMAIL or str(verified.get("email", "")).strip().casefold() != OWNER_EMAIL:
+                        self.send_json(403, {"error": "The verified TMP Server owner identity is required."})
+                        return
+                    if not tmpserver_auth.recover_owner(OWNER_EMAIL, verified["email"], payload.get("password")):
+                        self.send_json(400, {"error": "The owner password could not be changed."})
+                        return
+                    user = next((item for item in tmpserver_auth.list_users() if item["role"] == "owner"), None)
+                    token = tmpserver_auth.create_session_for_user(user["id"]) if user else None
+                    if not token:
+                        self.send_json(503, {"error": "Password changed; sign in again to continue."}, self.clear_auth_cookie_headers())
+                        return
+                    self.send_json(200, {"user": user}, self.auth_cookie_headers(token))
+                    return
+                if parsed.path == "/api/auth/recovery/request":
+                    email = str(payload.get("email", "")).strip().casefold()
+                    if email and len(email) <= 254:
+                        challenge = tmpserver_auth.start_recovery(email)
+                        if challenge[2]:
+                            try:
+                                send_auth_code(email, challenge[1], "recovery")
+                            except RuntimeError:
+                                pass
+                        challenge_id = challenge[0]
+                    else:
+                        challenge_id = ""
+                    self.send_json(200, {"ok": True, "challengeId": challenge_id, "message": "If an account matches, a recovery code has been sent."})
+                    return
+                if parsed.path == "/api/auth/recovery/complete":
+                    if not tmpserver_auth.complete_recovery(str(payload.get("challengeId", "")), str(payload.get("code", "")), payload.get("password")):
+                        self.send_json(400, {"error": "The recovery code is invalid, expired, or the password could not be changed."})
+                        return
+                    self.send_json(200, {"ok": True, "message": "Password changed. Sign in with the new password."}, self.clear_auth_cookie_headers())
+                    return
+                if parsed.path == "/api/auth/invitations/accept":
+                    accepted = tmpserver_auth.accept_invitation(str(payload.get("token", "")), payload.get("password"))
+                    if not accepted:
+                        self.send_json(400, {"error": "The invitation is invalid, expired, or already used."})
+                        return
+                    self.send_json(200, {"user": accepted["user"]}, self.auth_cookie_headers(accepted["token"]))
+                    return
+                if parsed.path == "/api/auth/mfa/start":
+                    user = self.cookie_user()
+                    if not owner_user(user):
+                        self.send_json(403, {"error": "Only the owner can manage account-security settings."})
+                        return
+                    if not user or not tmpserver_auth.verify_user_password(user["id"], payload.get("password")):
+                        self.send_json(401, {"error": "Password verification failed or the account is temporarily locked."})
+                        return
+                    challenge = tmpserver_auth.start_mfa_enable(user["id"])
+                    if not challenge:
+                        self.send_json(409, {"error": "Email verification is already enabled or unavailable."})
+                        return
+                    try:
+                        send_auth_code(user["email"], challenge[1], "mfa_enable")
+                    except RuntimeError:
+                        self.send_json(503, {"error": "Email verification could not be delivered; the factor remains disabled."})
+                        return
+                    self.send_json(200, {"challengeId": challenge[0], "message": "A verification code was sent to your account email."})
+                    return
+                if parsed.path == "/api/auth/mfa/verify":
+                    user = self.cookie_user()
+                    if not owner_user(user):
+                        self.send_json(403, {"error": "Only the owner can manage account-security settings."})
+                        return
+                    if not user or not tmpserver_auth.verify_mfa_enable(user["id"], str(payload.get("challengeId", "")), str(payload.get("code", "")), self.client_address[0]):
+                        self.send_json(401, {"error": "The verification code is invalid, expired, or the account is temporarily locked."})
+                        return
+                    self.send_json(200, {"ok": True, "mfaEmail": True})
+                    return
+                if parsed.path == "/api/auth/mfa/disable":
+                    user = self.cookie_user()
+                    if not owner_user(user):
+                        self.send_json(403, {"error": "Only the owner can manage account-security settings."})
+                        return
+                    if not user or not tmpserver_auth.disable_mfa(user["id"], payload.get("password")):
+                        self.send_json(401, {"error": "Password verification failed or the account is temporarily locked."})
+                        return
+                    self.send_json(200, {"ok": True, "mfaEmail": False})
+                    return
+                if parsed.path == "/api/auth/invitations":
+                    user = self.cookie_user()
+                    if not owner_user(user):
+                        self.send_json(403, {"error": "Only the owner can invite TMP collaborators."})
+                        return
+                    invitation, token = tmpserver_auth.create_invitation(str(payload.get("email", "")), str(payload.get("role", "")), user["id"])
+                    try:
+                        send_invitation_email(invitation["email"], invitation["role"], token)
+                    except RuntimeError:
+                        tmpserver_auth.delete_invitation(invitation["id"])
+                        self.send_json(503, {"error": "The invitation was not saved because secure email delivery is unavailable."})
+                        return
+                    self.send_json(200, {"invitation": invitation})
+                    return
+                if parsed.path == "/api/auth/invitations/revoke":
+                    user = self.cookie_user()
+                    if not owner_user(user):
+                        self.send_json(403, {"error": "Only the owner can manage invitations."})
+                        return
+                    removed = tmpserver_auth.delete_invitation(str(payload.get("id", "")))
+                    self.send_json(200 if removed else 404, {"ok": removed})
+                    return
+                if parsed.path == "/api/auth/users/role":
+                    user = self.cookie_user()
+                    if not owner_user(user):
+                        self.send_json(403, {"error": "Only the owner can change collaborator roles."})
+                        return
+                    changed = tmpserver_auth.change_user_role(str(payload.get("id", "")), str(payload.get("role", "")))
+                    self.send_json(200 if changed else 404, {"ok": changed})
+                    return
+                if parsed.path == "/api/auth/users/remove":
+                    user = self.cookie_user()
+                    if not owner_user(user):
+                        self.send_json(403, {"error": "Only the owner can remove collaborators."})
+                        return
+                    removed = tmpserver_auth.remove_user(str(payload.get("id", "")))
+                    self.send_json(200 if removed else 404, {"ok": removed})
+                    return
+            except ValueError as error:
+                self.send_json(400, {"error": str(error)[:200]})
+                return
+            except Exception:
+                self.send_json(503, {"error": "TMP account security storage or mail delivery is unavailable."})
+                return
+            self.send_json(404, {"error": "Authentication route not found."})
+            return
+        if parsed.path.startswith("/api/gmail/proxy/"):
+            user = auth_user(self)
+            if not user:
+                self.send_json(403, {"error": "This Gmail action is not available to this role."})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 1 <= length <= 128 * 1024:
+                    self.send_json(413 if length > 128 * 1024 else 400, {"error": "Invalid Gmail request size."})
+                    return
+                payload = json.loads(self.rfile.read(length))
+                if not isinstance(payload, dict):
+                    raise ValueError
+            except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+                self.send_json(400, {"error": "Invalid Gmail request body."})
+                return
+            suffix = parsed.path.removeprefix("/api/gmail/proxy")
+            status, result = gmail_proxy_request(user, "POST", suffix, parsed.query, payload)
+            self.send_json(status, result)
+            return
         gmail_routes = {"/api/gmail/oauth/exchange", "/api/gmail/access-token", "/api/gmail/disconnect"}
         if parsed.path in gmail_routes:
             is_exchange = parsed.path == "/api/gmail/oauth/exchange"
@@ -1298,8 +1933,8 @@ class Handler(BaseHTTPRequestHandler):
             if not user:
                 self.send_json(401, {"error": "authenticated owner session required"})
                 return
-            if not owner_user(user):
-                self.send_json(403, {"error": "Only the configured TMP Server owner can change Minecraft plugins."})
+            if not minecraft_admin_user(user):
+                self.send_json(403, {"error": "Minecraft Admin access is required to change plugins."})
                 return
             try:
                 if parsed.path.endswith("/upload"):
@@ -1473,7 +2108,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(400, {"error": f"Cloud operation failed: {error}"})
                 return
         website_match = re.fullmatch(r"/api/websites/([a-z0-9-]+)/(deploy|lifecycle|delete)", self.path)
-        if self.path not in {"/api/minecraft/whitelist", "/api/minecraft/command", "/api/minecraft/lifecycle", "/api/minecraft/backup", "/api/minecraft/settings", "/api/websites"} and not website_match:
+        if self.path not in {"/api/minecraft/whitelist", "/api/minecraft/command", "/api/minecraft/lifecycle", "/api/minecraft/backup", "/api/minecraft/settings", "/api/minecraft/players", "/api/websites"} and not website_match:
             self.send_json(404, {"error": "not found"})
             return
         if not auth_user(self):
@@ -1481,8 +2116,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/api/minecraft/settings":
             user = auth_user(self)
-            if not owner_user(user):
-                self.send_json(403, {"error": "Only the configured TMP Server owner can change Minecraft settings."})
+            if not minecraft_admin_user(user):
+                self.send_json(403, {"error": "Minecraft Admin access is required to change settings."})
                 return
             storage = ensure_cloud_storage()
             if not storage["available"]:
@@ -1625,7 +2260,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
         try:
             length = int(self.headers.get("Content-Length", "0"))
+            if not 1 <= length <= 4096:
+                raise ValueError("Invalid Minecraft operation request size.")
             payload = json.loads(self.rfile.read(length))
+            if not isinstance(payload, dict):
+                raise ValueError("Minecraft operation request must be a JSON object.")
             username = str(payload.get("username", "")).strip()
             action = str(payload.get("action", "add")).strip().lower()
             command = str(payload.get("command", "")).strip()
@@ -1662,6 +2301,19 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if not command_args:
                 self.send_json(400, {"error": "Command cannot be empty"})
+                return
+        elif self.path == "/api/minecraft/players":
+            if not USERNAME_RE.fullmatch(username):
+                self.send_json(400, {"error": "Minecraft username must be 3–16 letters, numbers, underscore, or dot"})
+                return
+            reason = str(payload.get("reason", "")).strip()
+            if len(reason) > 120 or any(ord(char) < 32 or ord(char) == 127 for char in reason):
+                self.send_json(400, {"error": "Player reason must be 120 characters or fewer."})
+                return
+            if action in {"op", "deop", "kick", "ban", "pardon"}:
+                command_args = [action, username, reason] if action in {"kick", "ban"} and reason else [action, username]
+            else:
+                self.send_json(400, {"error": "Player action must be op, deop, kick, ban, or pardon."})
                 return
         else:
             lifecycle = action

@@ -46,6 +46,7 @@ type UtilityApp = "calendar" | "keep" | "tasks" | "contacts";
 
 type TMPMailWorkspaceProps = {
   ownerEmail: string;
+  role: "owner" | "admin" | "viewer";
   status: GmailStatus | null;
   statusLoading: boolean;
   clientIdReady: boolean;
@@ -201,6 +202,7 @@ function searchPhrase(label: string, value: string): string {
 export default function TMPMailWorkspace(props: TMPMailWorkspaceProps) {
   const {
     ownerEmail,
+    role,
     status,
     statusLoading,
     clientIdReady,
@@ -244,6 +246,8 @@ export default function TMPMailWorkspace(props: TMPMailWorkspaceProps) {
     onDismissNotice,
   } = props;
 
+  const isOwner = role === "owner";
+  const canSend = role !== "viewer";
   const [theme, setTheme] = useState<Theme>(() =>
     localPreference("tmp-mail-theme", "light", ["light", "dark"])
   );
@@ -371,7 +375,7 @@ export default function TMPMailWorkspace(props: TMPMailWorkspaceProps) {
     status?.error ||
     (isConfigured
       ? clientIdReady
-        ? `Host setup is ready. Connect the Google account that matches ${ownerEmail || "the signed-in TMP owner"}.`
+        ? isOwner ? `Host setup is ready. Connect the configured TMP Gmail account ${ownerEmail || "through the owner session"}.` : "The shared Gmail connection is not active. Ask the TMP owner to connect the authorized account."
         : "The host is configured, but this build is missing VITE_GOOGLE_CLIENT_ID. Add it as a GitHub Actions repository variable and redeploy."
       : "Google OAuth is not configured on the host. Mail stays unavailable until the existing private host setup is complete.");
 
@@ -530,60 +534,14 @@ export default function TMPMailWorkspace(props: TMPMailWorkspaceProps) {
                     .toUpperCase()}
                 </span>
                 <strong>{status?.email || "Gmail not connected"}</strong>
-                <small>TMP owner: {ownerEmail || "Not configured"}</small>
+                <small>TMP {role} session</small>
               </div>
-              <a
-                role="menuitem"
-                href="https://myaccount.google.com/"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                Manage Google Account <ExternalLink size={14} />
-              </a>
-              <button
-                role="menuitem"
-                type="button"
-                onClick={() => openSettings("accounts")}
-              >
-                TMP Mail account settings
-              </button>
-              {isConnected ? (
-                <>
-                  <button
-                    role="menuitem"
-                    type="button"
-                    onClick={() => {
-                      setAccountMenuOpen(false);
-                      onConnect();
-                    }}
-                  >
-                    Re-authorize Google
-                  </button>
-                  <button
-                    role="menuitem"
-                    type="button"
-                    className="is-danger"
-                    onClick={() => {
-                      setAccountMenuOpen(false);
-                      onDisconnect();
-                    }}
-                  >
-                    Disconnect Gmail
-                  </button>
-                </>
-              ) : (
-                <button
-                  role="menuitem"
-                  type="button"
-                  onClick={() => {
-                    setAccountMenuOpen(false);
-                    onConnect();
-                  }}
-                  disabled={busy}
-                >
-                  Connect Google
-                </button>
-              )}
+              {isOwner && <a role="menuitem" href="https://myaccount.google.com/" target="_blank" rel="noopener noreferrer">Manage Google Account <ExternalLink size={14} /></a>}
+              <button role="menuitem" type="button" onClick={() => openSettings(isOwner ? "accounts" : "general")}>TMP Mail preferences</button>
+              {isOwner && (isConnected ? <>
+                <button role="menuitem" type="button" onClick={() => { setAccountMenuOpen(false); onConnect(); }}>Re-authorize Google</button>
+                <button role="menuitem" type="button" className="is-danger" onClick={() => { setAccountMenuOpen(false); onDisconnect(); }}>Disconnect Gmail</button>
+              </> : <button role="menuitem" type="button" onClick={() => { setAccountMenuOpen(false); onConnect(); }} disabled={busy}>Connect Google</button>)}
             </div>
           )}
         </div>
@@ -789,7 +747,7 @@ export default function TMPMailWorkspace(props: TMPMailWorkspaceProps) {
                 {statusLoading
                   ? "Checking Gmail connection…"
                   : isConfigured
-                    ? "Connect your Gmail account"
+                    ? isOwner ? "Connect the authorized Gmail account" : "Gmail needs owner setup"
                     : "Gmail setup is not ready"}
               </h1>
               <p>
@@ -800,11 +758,11 @@ export default function TMPMailWorkspace(props: TMPMailWorkspaceProps) {
               <div className="tmp-gmail-owner-check">
                 <ShieldCheck size={16} />
                 <span>
-                  TMP Server owner session:{" "}
-                  <strong>{ownerEmail || "Owner email unavailable"}</strong>
+                  TMP Server {role} session:{" "}
+                  <strong>{ownerEmail || "Account email unavailable"}</strong>
                 </span>
               </div>
-              {isConfigured && (
+              {isOwner && isConfigured && (
                 <button
                   type="button"
                   className="tmp-gmail-primary-button"
@@ -815,7 +773,7 @@ export default function TMPMailWorkspace(props: TMPMailWorkspaceProps) {
                   {busy ? "Waiting for Google…" : "Connect Google"}
                 </button>
               )}
-              {!isConfigured && (
+              {(!isConfigured || !isOwner) && (
                 <button
                   type="button"
                   className="tmp-gmail-secondary-button"
@@ -841,28 +799,10 @@ export default function TMPMailWorkspace(props: TMPMailWorkspaceProps) {
                   <ArrowLeft size={18} />
                 </button>
                 <div className="tmp-gmail-reader-actions">
-                  <button
-                    type="button"
-                    className="tmp-gmail-icon-button"
-                    aria-label={
-                      selected.starred ? "Remove star" : "Star message"
-                    }
-                    title={selected.starred ? "Remove star" : "Star"}
-                    onClick={() => onToggleStar(selected)}
-                  >
-                    <Star
-                      size={18}
-                      fill={selected.starred ? "currentColor" : "none"}
-                      className={selected.starred ? "is-starred" : ""}
-                    />
-                  </button>
-                  <button
-                    type="button"
-                    className="tmp-gmail-secondary-button tmp-gmail-reply-button"
-                    onClick={() => onStartReply(selected)}
-                  >
-                    <Reply size={15} /> Reply
-                  </button>
+                  {canSend && <>
+                    <button type="button" className="tmp-gmail-icon-button" aria-label={selected.starred ? "Remove star" : "Star message"} title={selected.starred ? "Remove star" : "Star"} onClick={() => onToggleStar(selected)}><Star size={18} fill={selected.starred ? "currentColor" : "none"} className={selected.starred ? "is-starred" : ""} /></button>
+                    <button type="button" className="tmp-gmail-secondary-button tmp-gmail-reply-button" onClick={() => onStartReply(selected)}><Reply size={15} /> Reply</button>
+                  </>}
                 </div>
               </div>
               <h1
@@ -903,13 +843,7 @@ export default function TMPMailWorkspace(props: TMPMailWorkspaceProps) {
                 </div>
               )}
               <div className="tmp-gmail-reader-footer">
-                <button
-                  type="button"
-                  className="tmp-gmail-secondary-button"
-                  onClick={() => onStartReply(selected)}
-                >
-                  <Reply size={15} /> Reply
-                </button>
+                {canSend && <button type="button" className="tmp-gmail-secondary-button" onClick={() => onStartReply(selected)}><Reply size={15} /> Reply</button>}
                 <span>
                   Unread status is unchanged in Gmail when opened here.
                 </span>
@@ -1038,20 +972,7 @@ export default function TMPMailWorkspace(props: TMPMailWorkspaceProps) {
                           {formatDate(message.date, true)}
                         </time>
                       </button>
-                      <button
-                        type="button"
-                        className={`tmp-gmail-star-button ${message.starred ? "is-starred" : ""}`}
-                        aria-label={
-                          message.starred ? "Remove star" : "Star message"
-                        }
-                        title={message.starred ? "Remove star" : "Star"}
-                        onClick={() => onToggleStar(message)}
-                      >
-                        <Star
-                          size={18}
-                          fill={message.starred ? "currentColor" : "none"}
-                        />
-                      </button>
+                      {canSend && <button type="button" className={`tmp-gmail-star-button ${message.starred ? "is-starred" : ""}`} aria-label={message.starred ? "Remove star" : "Star message"} title={message.starred ? "Remove star" : "Star"} onClick={() => onToggleStar(message)}><Star size={18} fill={message.starred ? "currentColor" : "none"} /></button>}
                     </div>
                   ))
                 ) : (
@@ -1171,7 +1092,7 @@ export default function TMPMailWorkspace(props: TMPMailWorkspaceProps) {
         )}
       </div>
 
-      {composeOpen && isConnected && (
+      {composeOpen && isConnected && canSend && (
         <div
           className="tmp-gmail-compose-backdrop"
           role="presentation"
@@ -1277,7 +1198,7 @@ export default function TMPMailWorkspace(props: TMPMailWorkspaceProps) {
               className="tmp-gmail-settings-tabs"
               aria-label="Settings sections"
             >
-              {(["general", "accounts", "privacy"] as SettingsTab[]).map(
+              {(isOwner ? ["general", "accounts", "privacy"] as SettingsTab[] : ["general", "privacy"] as SettingsTab[]).map(
                 tab => (
                   <button
                     key={tab}
@@ -1349,7 +1270,7 @@ export default function TMPMailWorkspace(props: TMPMailWorkspaceProps) {
                 </div>
               </div>
             )}
-            {settingsTab === "accounts" && (
+            {isOwner && settingsTab === "accounts" && (
               <div className="tmp-gmail-settings-content">
                 <h3>Connected accounts</h3>
                 <div className="tmp-gmail-account-card">
@@ -1375,8 +1296,7 @@ export default function TMPMailWorkspace(props: TMPMailWorkspaceProps) {
                   </div>
                 </div>
                 <p>
-                  Only the existing owner session can use this mailbox. The
-                  Google account must match the configured owner.
+                  Only the TMP owner can connect, re-authorize, or disconnect Google. Collaborators use the owner-authorized connection through the protected host proxy.
                 </p>
                 {isConnected ? (
                   <div className="tmp-gmail-settings-actions">
@@ -1416,8 +1336,7 @@ export default function TMPMailWorkspace(props: TMPMailWorkspaceProps) {
                   <li>
                     <ShieldCheck size={16} />
                     <span>
-                      TMP Mail is protected by the existing Supabase owner-only
-                      sign-in.
+                      TMP Mail is protected by the shared TMP password and role-checked host session.
                     </span>
                   </li>
                   <li>
@@ -1430,8 +1349,7 @@ export default function TMPMailWorkspace(props: TMPMailWorkspaceProps) {
                   <li>
                     <Search size={16} />
                     <span>
-                      Google access tokens are short-lived and held in browser
-                      memory, not saved in local storage.
+                      {isOwner ? "Owner Google access tokens are short-lived and held in browser memory only." : "Collaborators use a role-checked host proxy; Google OAuth tokens are never returned to their browser."}
                     </span>
                   </li>
                   <li>
@@ -1444,9 +1362,7 @@ export default function TMPMailWorkspace(props: TMPMailWorkspaceProps) {
                   <li>
                     <Star size={16} />
                     <span>
-                      Star/unstar is a Gmail action. Opening unread mail changes
-                      only its appearance in this view; Gmail's unread label is
-                      unchanged.
+                      {canSend ? "Admins can star or unstar messages. Opening unread mail changes only its appearance in this view; Gmail's unread label is unchanged." : "Viewer access does not alter Gmail labels. Opening unread mail changes only its appearance in this view."}
                     </span>
                   </li>
                   <li>

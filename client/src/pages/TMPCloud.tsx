@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import type { Session } from "@supabase/supabase-js";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   Check,
@@ -19,7 +18,8 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import { isOwnerSession, ownerEmail, supabase, supabaseConfigured } from "@/lib/supabase";
+import { useTMPAuth } from "@/lib/tmp-auth";
+import TMPAccountSecurity from "@/components/TMPAccountSecurity";
 import type { CloudFile } from "@/lib/tmp-data";
 import CloudPanel, { type CloudCategory } from "./CloudPanel";
 import "./TMPCloud.css";
@@ -56,13 +56,8 @@ function routeError(response: Response, payload: { error?: unknown }, action: st
 }
 
 export default function TMPCloud() {
-  const [session, setSession] = useState<Session | null>(null);
-  const [checking, setChecking] = useState(true);
-  const [email, setEmail] = useState(ownerEmail);
-  const [code, setCode] = useState("");
-  const [codeSent, setCodeSent] = useState(false);
-  const [authBusy, setAuthBusy] = useState(false);
-  const [authError, setAuthError] = useState("");
+  const { user, request, signOut } = useTMPAuth();
+  const canWrite = user?.role !== "viewer";
   const [files, setFiles] = useState<CloudFile[]>([]);
   const [folders, setFolders] = useState<string[]>([]);
   const [usedBytes, setUsedBytes] = useState(0);
@@ -121,31 +116,7 @@ export default function TMPCloud() {
     };
   }, []);
 
-  useEffect(() => {
-    document.title = "TMP Cloud · TMP Server";
-    if (!supabase) {
-      setChecking(false);
-      return;
-    }
-    let active = true;
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, next) => {
-      if (!active) return;
-      setSession(next);
-      setChecking(false);
-    });
-    void supabase.auth.getSession().then(({ data }) => {
-      if (active) {
-        setSession(data.session);
-        setChecking(false);
-      }
-    }).catch(() => {
-      if (active) setChecking(false);
-    });
-    return () => {
-      active = false;
-      subscription.unsubscribe();
-    };
-  }, []);
+  useEffect(() => { document.title = "TMP Cloud · TMP Server"; }, []);
 
   useEffect(() => {
     const focusSearch = (event: KeyboardEvent) => {
@@ -164,56 +135,7 @@ export default function TMPCloud() {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  const sendCode = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!supabase || !ownerEmail) return;
-    const normalized = email.trim().toLowerCase();
-    if (normalized !== ownerEmail) {
-      setAuthError(`TMP Cloud is restricted to ${ownerEmail}.`);
-      return;
-    }
-    setAuthBusy(true);
-    setAuthError("");
-    const { error: authFailure } = await supabase.auth.signInWithOtp({
-      email: normalized,
-      options: { shouldCreateUser: false, emailRedirectTo: undefined },
-    });
-    setAuthBusy(false);
-    if (authFailure) setAuthError(authFailure.message);
-    else setCodeSent(true);
-  };
-
-  const verifyCode = async (event: FormEvent) => {
-    event.preventDefault();
-    const normalizedEmail = email.trim().toLowerCase();
-    const normalizedCode = code.replace(/\s/g, "");
-    if (!supabase || normalizedEmail !== ownerEmail || normalizedCode.length < 6) return;
-    setAuthBusy(true);
-    setAuthError("");
-    const { error: authFailure } = await supabase.auth.verifyOtp({ email: normalizedEmail, token: normalizedCode, type: "email" });
-    setAuthBusy(false);
-    if (authFailure) setAuthError(authFailure.message);
-  };
-
-  const signOut = async () => {
-    await supabase?.auth.signOut();
-    setSession(null);
-    setCode("");
-    setCodeSent(false);
-    setAuthError("");
-    setFiles([]);
-    setFolders([]);
-    setUsedBytes(0);
-    setStorageAvailable(null);
-  };
-
-  const cloudRequest = useCallback(async (path: string, init: RequestInit = {}) => {
-    if (!isOwnerSession(session) || !session?.access_token) throw new Error("Sign in with the TMP Server owner account to access Cloud.");
-    if (!hostApiUrl) throw new Error("The host API URL is not configured in this build.");
-    const headers = new Headers(init.headers);
-    headers.set("Authorization", `Bearer ${session.access_token}`);
-    return fetch(`${hostApiUrl}${path}`, { ...init, headers, credentials: "omit" });
-  }, [session]);
+  const cloudRequest = useCallback((path: string, init: RequestInit = {}) => request(path, init), [request]);
 
   const loadCloudFiles = useCallback(async (): Promise<boolean> => {
     let unavailable = false;
@@ -255,11 +177,11 @@ export default function TMPCloud() {
   }, [cloudRequest]);
 
   useEffect(() => {
-    if (!isOwnerSession(session) || !hostApiUrl) return;
+    if (!user || !hostApiUrl) return;
     void loadCloudFiles();
     const timer = window.setInterval(() => void loadCloudFiles(), 15000);
     return () => window.clearInterval(timer);
-  }, [session, loadCloudFiles]);
+  }, [user, loadCloudFiles]);
 
   async function refreshCloud() {
     setBusy(true);
@@ -268,6 +190,7 @@ export default function TMPCloud() {
   }
 
   async function createFolder(path: string): Promise<boolean> {
+    if (!canWrite) { setError("Viewer access is read-only."); return false; }
     setBusy(true);
     setError("");
     try {
@@ -316,7 +239,7 @@ export default function TMPCloud() {
   }
 
   async function uploadFiles(selected: File[], folder: string) {
-    if (!selected.length) return;
+    if (!canWrite || !selected.length) return;
     const names = new Set<string>();
     const duplicates = new Set<string>();
     for (const file of selected) {
@@ -355,6 +278,7 @@ export default function TMPCloud() {
   }
 
   async function backupMinecraft() {
+    if (!canWrite) { setError("Viewer access is read-only."); return; }
     setBusy(true);
     setError("");
     try {
@@ -410,6 +334,7 @@ export default function TMPCloud() {
   }, [cloudRequest]);
 
   async function deleteFile(file: CloudFile) {
+    if (!canWrite) { setError("Viewer access is read-only."); return; }
     if (!window.confirm(`Delete ${file.path} from TMP Cloud? This permanently removes the file from host storage.`)) return;
     setBusy(true);
     setError("");
@@ -426,18 +351,13 @@ export default function TMPCloud() {
     }
   }
 
-  const owner = isOwnerSession(session);
-
-  if (!supabaseConfigured) return <div className="tmp-cloud-gate" data-theme={effectiveTheme}><section className="tmp-cloud-auth-card" role="alert"><span className="tmp-cloud-auth-icon"><LockKeyhole size={23} /></span><p className="tmp-cloud-eyebrow">TMP CLOUD / SETUP REQUIRED</p><h1>Private Cloud access is unavailable.</h1><p>Supabase owner-auth settings are missing from this build. No Cloud data is loaded until the existing owner allowlist is configured.</p></section></div>;
-  if (checking) return <div className="tmp-cloud-gate" data-theme={effectiveTheme}><div className="tmp-cloud-loading" role="status"><LoaderCircle size={19} className="tmp-cloud-spin" /> Checking the owner session…</div></div>;
-  if (session && !owner) return <div className="tmp-cloud-gate" data-theme={effectiveTheme}><section className="tmp-cloud-auth-card"><span className="tmp-cloud-auth-icon"><LockKeyhole size={23} /></span><p className="tmp-cloud-eyebrow">TMP CLOUD / ACCESS DENIED</p><h1>This Cloud is owner-only.</h1><p>The signed-in Supabase account is not the configured TMP Server owner. No Cloud files have been requested.</p><button className="tmp-cloud-button" onClick={() => void signOut()}><LogOut size={15} /> Sign out and use owner account</button></section></div>;
-  if (!owner) return <div className="tmp-cloud-gate" data-theme={effectiveTheme}><section className="tmp-cloud-auth-card" aria-labelledby="tmp-cloud-auth-title"><span className="tmp-cloud-auth-icon"><LockKeyhole size={23} /></span><p className="tmp-cloud-eyebrow">TMP CLOUD / OWNER ACCESS</p><h1 id="tmp-cloud-auth-title">Your files, privately.</h1>{!ownerEmail ? <p>Owner email is not configured. Cloud stays locked until the existing owner allowlist is restored.</p> : codeSent ? <><p>A one-time code was sent to <strong>{ownerEmail}</strong>. Enter it here to open TMP Cloud.</p><form className="tmp-cloud-auth-form" onSubmit={verifyCode}><label htmlFor="tmp-cloud-code">Email verification code</label><input id="tmp-cloud-code" inputMode="numeric" autoComplete="one-time-code" value={code} onChange={event => setCode(event.target.value.replace(/\D/g, ""))} placeholder="123456" maxLength={10} required />{authError && <p className="tmp-cloud-error" role="alert">{authError}</p>}<button className="tmp-cloud-button primary" type="submit" disabled={authBusy}>{authBusy ? "Verifying…" : "Verify and open TMP Cloud"}<ArrowRight size={15} /></button><button className="tmp-cloud-button secondary" type="button" onClick={() => { setCodeSent(false); setCode(""); setAuthError(""); }}>Use a different email</button></form></> : <><p>Sign in with the configured TMP Server owner account. Public sign-up is disabled.</p><form className="tmp-cloud-auth-form" onSubmit={sendCode}><label htmlFor="tmp-cloud-email">Owner email</label><input id="tmp-cloud-email" type="email" value={email} onChange={event => setEmail(event.target.value)} autoComplete="email" required />{authError && <p className="tmp-cloud-error" role="alert">{authError}</p>}<button className="tmp-cloud-button primary" type="submit" disabled={authBusy}>{authBusy ? "Sending code…" : "Send owner sign-in code"}<ArrowRight size={15} /></button><small><ShieldCheck size={14} /> Access restricted to {ownerEmail}.</small></form></>}</section></div>;
+  if (!user) return null;
 
   return <div className="tmp-cloud-root" data-theme={effectiveTheme} data-density={density}>
     <header className="tmp-cloud-topbar">
       <a className="tmp-cloud-brand" href="https://cloud.tmpserver.com/" aria-label="TMP Cloud home"><span className="tmp-cloud-brand-mark"><Cloud size={19} /></span><span><strong>TMP</strong><b>CLOUD</b><small>PRIVATE FILE CONSOLE</small></span></a>
       <label className="tmp-cloud-top-search"><Search size={17} /><input ref={searchInputRef} value={searchQuery} onChange={event => setSearchQuery(event.target.value)} placeholder="Search files in this folder" aria-label="Search TMP Cloud files and folders" /><kbd>/</kbd></label>
-      <div className="tmp-cloud-top-actions"><span className="tmp-cloud-owner"><ShieldCheck size={14} /> Owner only</span><button type="button" className="tmp-cloud-refresh" onClick={() => void refreshCloud()} disabled={busy || storageAvailable !== true} aria-label="Refresh Cloud files" title="Refresh"><RefreshCw size={16} /></button><div className="tmp-cloud-account-area" ref={accountMenuRef}><button type="button" className="tmp-cloud-avatar" onClick={() => setAccountMenuOpen(value => !value)} title={`Account settings for ${ownerEmail}`} aria-label={`Open account menu for ${ownerEmail}`} aria-haspopup="menu" aria-expanded={accountMenuOpen}><span>{ownerEmail.slice(0, 1).toUpperCase()}</span><ChevronDown size={12} /></button>{accountMenuOpen && <div className="tmp-cloud-account-menu" role="menu" aria-label="TMP Cloud account"><div className="tmp-cloud-account-summary"><span className="tmp-cloud-avatar-large">{ownerEmail.slice(0, 1).toUpperCase()}</span><span><strong>{ownerEmail}</strong><small>TMP Server owner</small></span></div><button type="button" role="menuitem" onClick={() => { setSettingsOpen(true); setAccountMenuOpen(false); }}><Settings2 size={16} /><span>Account settings</span><ChevronRight size={15} /></button><button type="button" role="menuitem" onClick={() => void signOut()}><LogOut size={16} /><span>Sign out</span></button></div>}</div></div>
+      <div className="tmp-cloud-top-actions"><span className="tmp-cloud-owner"><ShieldCheck size={14} /> {user.role.toUpperCase()} access</span><button type="button" className="tmp-cloud-refresh" onClick={() => void refreshCloud()} disabled={busy || storageAvailable !== true} aria-label="Refresh Cloud files" title="Refresh"><RefreshCw size={16} /></button><div className="tmp-cloud-account-area" ref={accountMenuRef}><button type="button" className="tmp-cloud-avatar" onClick={() => setAccountMenuOpen(value => !value)} title={`Account settings for ${user.email}`} aria-label={`Open account menu for ${user.email}`} aria-haspopup="menu" aria-expanded={accountMenuOpen}><span>{user.email.slice(0, 1).toUpperCase()}</span><ChevronDown size={12} /></button>{accountMenuOpen && <div className="tmp-cloud-account-menu" role="menu" aria-label="TMP Cloud account"><div className="tmp-cloud-account-summary"><span className="tmp-cloud-avatar-large">{user.email.slice(0, 1).toUpperCase()}</span><span><strong>{user.email}</strong><small>TMP Server {user.role}</small></span></div><button type="button" role="menuitem" onClick={() => { setSettingsOpen(true); setAccountMenuOpen(false); }}><Settings2 size={16} /><span>Account settings</span><ChevronRight size={15} /></button><button type="button" role="menuitem" onClick={() => void signOut()}><LogOut size={16} /><span>Sign out</span></button></div>}</div></div>
     </header>
     <div className="tmp-cloud-breadcrumb-strip"><div className="tmp-cloud-path-label"><Cloud size={14} /><span>Storage</span><span className="tmp-cloud-separator">/</span><strong>My Cloud</strong></div><div className="tmp-cloud-security"><HardDrive size={13} /> {storageAvailable === true ? "Verified external HDD" : storageAvailable === false ? "External HDD unavailable" : "Storage status pending"}</div></div>
     <main className="tmp-cloud-main">
@@ -465,9 +385,10 @@ export default function TMPCloud() {
         searchQuery={searchQuery}
         onSearchQueryChange={setSearchQuery}
         onRefresh={() => void refreshCloud()}
+        canWrite={canWrite}
       />
     </main>
-    {settingsOpen && <div className="tmp-cloud-settings-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setSettingsOpen(false); }}><section className="tmp-cloud-settings-dialog" role="dialog" aria-modal="true" aria-labelledby="tmp-cloud-settings-title"><header><div><p className="tmp-cloud-eyebrow">TMP CLOUD / PREFERENCES</p><h2 id="tmp-cloud-settings-title">Account settings</h2></div><button type="button" className="tmp-cloud-settings-close" onClick={() => setSettingsOpen(false)} aria-label="Close account settings"><X size={18} /></button></header><div className="tmp-cloud-settings-profile"><span className="tmp-cloud-avatar-large">{ownerEmail.slice(0, 1).toUpperCase()}</span><span><strong>{ownerEmail}</strong><small><ShieldCheck size={13} /> Owner account · protected access</small></span></div><section className="tmp-cloud-settings-section"><div><h3>Appearance</h3><p>Choose how TMP Cloud looks on this device.</p></div><div className="tmp-cloud-choice-grid" role="radiogroup" aria-label="Appearance"><button type="button" role="radio" aria-checked={appearance === "light"} className={appearance === "light" ? "selected" : ""} onClick={() => setAppearance("light")}><Sun size={17} /><strong>Light</strong><small>Bright surfaces</small>{appearance === "light" && <Check size={15} className="selected-check" />}</button><button type="button" role="radio" aria-checked={appearance === "dark"} className={appearance === "dark" ? "selected" : ""} onClick={() => setAppearance("dark")}><Moon size={17} /><strong>Dark</strong><small>Low-light comfort</small>{appearance === "dark" && <Check size={15} className="selected-check" />}</button><button type="button" role="radio" aria-checked={appearance === "system"} className={appearance === "system" ? "selected" : ""} onClick={() => setAppearance("system")}><Monitor size={17} /><strong>System</strong><small>Follow device setting</small>{appearance === "system" && <Check size={15} className="selected-check" />}</button></div></section><section className="tmp-cloud-settings-section"><div><h3>Display density</h3><p>Adjust the space used by file cards.</p></div><div className="tmp-cloud-segmented" role="radiogroup" aria-label="Display density"><button type="button" role="radio" aria-checked={density === "comfortable"} className={density === "comfortable" ? "selected" : ""} onClick={() => setDensity("comfortable")}>Comfortable</button><button type="button" role="radio" aria-checked={density === "compact"} className={density === "compact" ? "selected" : ""} onClick={() => setDensity("compact")}>Compact</button></div></section><section className="tmp-cloud-settings-section"><div><h3>File previews</h3><p>Safe image, PDF, and text previews stay within the existing size limits.</p></div><label className="tmp-cloud-switch"><span><strong>Automatic inline previews</strong><small>Load previews as eligible files enter view.</small></span><input type="checkbox" role="switch" checked={autoPreviews} onChange={event => setAutoPreviews(event.target.checked)} /><span className="tmp-cloud-switch-track" aria-hidden="true" /></label></section><p className="tmp-cloud-settings-note">These preferences are saved only in this browser. They do not change your owner sign-in, Gmail settings, server configuration, or files.</p></section></div>}
+    {settingsOpen && <div className="tmp-cloud-settings-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setSettingsOpen(false); }}><section className="tmp-cloud-settings-dialog" role="dialog" aria-modal="true" aria-labelledby="tmp-cloud-settings-title"><header><div><p className="tmp-cloud-eyebrow">TMP CLOUD / PREFERENCES</p><h2 id="tmp-cloud-settings-title">Account settings</h2></div><button type="button" className="tmp-cloud-settings-close" onClick={() => setSettingsOpen(false)} aria-label="Close account settings"><X size={18} /></button></header><div className="tmp-cloud-settings-profile"><span className="tmp-cloud-avatar-large">{user.email.slice(0, 1).toUpperCase()}</span><span><strong>{user.email}</strong><small><ShieldCheck size={13} /> Owner account · protected access</small></span></div><section className="tmp-cloud-settings-section"><div><h3>Appearance</h3><p>Choose how TMP Cloud looks on this device.</p></div><div className="tmp-cloud-choice-grid" role="radiogroup" aria-label="Appearance"><button type="button" role="radio" aria-checked={appearance === "light"} className={appearance === "light" ? "selected" : ""} onClick={() => setAppearance("light")}><Sun size={17} /><strong>Light</strong><small>Bright surfaces</small>{appearance === "light" && <Check size={15} className="selected-check" />}</button><button type="button" role="radio" aria-checked={appearance === "dark"} className={appearance === "dark" ? "selected" : ""} onClick={() => setAppearance("dark")}><Moon size={17} /><strong>Dark</strong><small>Low-light comfort</small>{appearance === "dark" && <Check size={15} className="selected-check" />}</button><button type="button" role="radio" aria-checked={appearance === "system"} className={appearance === "system" ? "selected" : ""} onClick={() => setAppearance("system")}><Monitor size={17} /><strong>System</strong><small>Follow device setting</small>{appearance === "system" && <Check size={15} className="selected-check" />}</button></div></section><section className="tmp-cloud-settings-section"><div><h3>Display density</h3><p>Adjust the space used by file cards.</p></div><div className="tmp-cloud-segmented" role="radiogroup" aria-label="Display density"><button type="button" role="radio" aria-checked={density === "comfortable"} className={density === "comfortable" ? "selected" : ""} onClick={() => setDensity("comfortable")}>Comfortable</button><button type="button" role="radio" aria-checked={density === "compact"} className={density === "compact" ? "selected" : ""} onClick={() => setDensity("compact")}>Compact</button></div></section><section className="tmp-cloud-settings-section"><div><h3>File previews</h3><p>Safe image, PDF, and text previews stay within the existing size limits.</p></div><label className="tmp-cloud-switch"><span><strong>Automatic inline previews</strong><small>Load previews as eligible files enter view.</small></span><input type="checkbox" role="switch" checked={autoPreviews} onChange={event => setAutoPreviews(event.target.checked)} /><span className="tmp-cloud-switch-track" aria-hidden="true" /></label></section><TMPAccountSecurity embedded /><p className="tmp-cloud-settings-note">These preferences are saved only in this browser. They do not change your owner sign-in, Gmail settings, server configuration, or files.</p></section></div>}
     <footer className="tmp-cloud-footer"><span><ShieldCheck size={13} /> Private TMP Server storage · content stays on the verified external HDD</span><a href="https://tmpserver.com/">Return to TMP Server</a></footer>
   </div>;
 }

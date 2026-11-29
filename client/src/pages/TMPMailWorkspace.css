@@ -1852,3 +1852,5 @@
     transform: none;
   }
 }
+
+.tm-mail-security-backdrop{position:fixed;inset:0;z-index:1000;display:grid;place-items:center;padding:18px;background:rgba(4,10,14,.68);backdrop-filter:blur(8px)}.tm-mail-security-dialog{width:min(100%,760px);max-height:min(90vh,900px);overflow:auto;border:1px solid rgba(150,190,175,.2);border-radius:18px;background:#101a20;color:#edf5f1;padding:20px;box-shadow:0 30px 90px rgba(0,0,0,.4)}.tm-mail-security-dialog>header{display:flex;align-items:center;justify-content:space-between;margin-bottom:18px}.tm-mail-security-dialog>header h2{margin:0;font-size:18px}.tm-mail-security-dialog>header button{display:grid;place-items:center;width:34px;height:34px;border:1px solid rgba(200,220,210,.18);border-radius:9px;background:transparent;color:inherit;cursor:pointer}@media(max-width:600px){.tm-mail-security-dialog{padding:16px;border-radius:14px}}

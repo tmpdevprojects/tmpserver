@@ -7,9 +7,9 @@ export const ownerEmail = (import.meta.env.VITE_SUPABASE_OWNER_EMAIL as string |
 export const supabaseConfigured = Boolean(url && anonKey && ownerEmail);
 export const supabase = supabaseConfigured ? createClient(url!, anonKey!, {
   auth: {
-    persistSession: true,
-    autoRefreshToken: true,
-    detectSessionInUrl: true,
+    persistSession: false,
+    autoRefreshToken: false,
+    detectSessionInUrl: false,
   },
 }) : null;
 

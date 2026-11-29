@@ -6,9 +6,10 @@ type Props = {
   onStatusChange: (site: Service, state: ServiceState) => void;
   onDelete: (site: Service) => void;
   onAdd: () => void;
+  canWrite?: boolean;
 };
 
-export default function ExternalSitesPanel({ sites, onStatusChange, onDelete, onAdd }: Props) {
+export default function ExternalSitesPanel({ sites, onStatusChange, onDelete, onAdd, canWrite = true }: Props) {
   return (
     <section className="external-sites-panel">
       <div className="external-sites-heading">
@@ -16,9 +17,9 @@ export default function ExternalSitesPanel({ sites, onStatusChange, onDelete, on
           <p className="eyebrow">BROWSER-LOCAL REGISTRY</p>
           <h2>Off-platform sites</h2>
         </div>
-        <button className="button secondary" onClick={onAdd}>
+        {canWrite && <button className="button secondary" onClick={onAdd}>
           <Plus size={15} /> Add external site
-        </button>
+        </button>}
       </div>
       <p className="route-help">
         These entries are only saved in this browser. Their Running, Degraded, or Stopped label is manual; it does not check, deploy, start, stop, or delete anything on the external host.
@@ -39,7 +40,7 @@ export default function ExternalSitesPanel({ sites, onStatusChange, onDelete, on
               ) : (
                 <p className="website-domain external-site-domain">No hostname recorded</p>
               )}
-              <div className="external-site-controls">
+              {canWrite && <div className="external-site-controls">
                 <label className="field-label">
                   Display status
                   <select
@@ -55,14 +56,14 @@ export default function ExternalSitesPanel({ sites, onStatusChange, onDelete, on
                 <button className="button danger-button" onClick={() => onDelete(site)}>
                   <Trash2 size={14} /> Remove
                 </button>
-              </div>
+              </div>}
             </article>
           ))}
         </div>
       ) : (
         <div className="cloud-empty external-sites-empty">
           <Globe size={22} />
-          <p>No off-platform Web app entries are saved in this browser. Add one here with its site name and optional hostname; its card will let you set the displayed status.</p>
+          <p>No off-platform Web app entries are saved in this browser. {canWrite ? "Add one here with its site name and optional hostname; its card will let you set the displayed status." : "An Admin can add browser-local site entries and set their displayed status."}</p>
         </div>
       )}
     </section>

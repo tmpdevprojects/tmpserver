@@ -23,6 +23,7 @@ import TMPMailWorkspace from "@/pages/TMPMailWorkspace";
 type MailPanelProps = {
   request: (path: string, init?: RequestInit) => Promise<Response>;
   ownerEmail: string;
+  role: "owner" | "admin" | "viewer";
   variant?: "compact" | "workspace";
 };
 
@@ -331,7 +332,9 @@ function requestErrorMessage(error: unknown, endpoint: string, fallback: string)
   return safeErrorMessage(error, fallback);
 }
 
-export default function MailPanel({ request, ownerEmail, variant = "compact" }: MailPanelProps) {
+export default function MailPanel({ request, ownerEmail, role, variant = "compact" }: MailPanelProps) {
+  const isOwner = role === "owner";
+  const canSend = role !== "viewer";
   const [status, setStatus] = useState<GmailStatus | null>(null);
   const [statusLoading, setStatusLoading] = useState(true);
   const [oauthReady, setOauthReady] = useState(false);
@@ -390,6 +393,7 @@ export default function MailPanel({ request, ownerEmail, variant = "compact" }: 
 
   useEffect(() => {
     void loadStatus();
+    if (!isOwner) return;
     let active = true;
     void loadGoogleIdentity().then(() => {
       if (active) setOauthReady(true);
@@ -397,9 +401,10 @@ export default function MailPanel({ request, ownerEmail, variant = "compact" }: 
       if (active) setOauthReady(false);
     });
     return () => { active = false; };
-  }, [loadStatus]);
+  }, [isOwner, loadStatus]);
 
   const getAccessToken = useCallback(async (force = false): Promise<string> => {
+    if (!isOwner) throw new Error("Direct Google authorization is available only to the TMP owner.");
     const cached = tokenRef.current;
     if (!force && cached && cached.expiresAt > Date.now() + 60_000) return cached.value;
     if (pendingTokenRef.current) return pendingTokenRef.current;
@@ -422,9 +427,33 @@ export default function MailPanel({ request, ownerEmail, variant = "compact" }: 
     } finally {
       if (pendingTokenRef.current === pending) pendingTokenRef.current = null;
     }
-  }, [stableRequest]);
+  }, [isOwner, stableRequest]);
 
   const gmailFetch = useCallback(async (url: string, init?: RequestInit): Promise<Response> => {
+    if (!isOwner) {
+      const parsed = new URL(url);
+      const prefix = "/gmail/v1/users/me";
+      if (parsed.origin !== "https://gmail.googleapis.com" || !parsed.pathname.startsWith(prefix)) {
+        throw new Error("This Gmail operation is outside the supported mailbox scope.");
+      }
+      const method = (init?.method || "GET").toUpperCase();
+      if (method !== "GET" && method !== "POST") throw new Error("This Gmail method is not supported.");
+      if (method === "POST" && !canSend) throw new Error("Viewer access is read-only.");
+      const suffix = parsed.pathname.slice(prefix.length);
+      if (!suffix.startsWith("/")) throw new Error("This Gmail route is not supported.");
+      let body: string | undefined;
+      if (init?.body !== undefined && init.body !== null) {
+        if (typeof init.body !== "string") throw new Error("This Gmail request body is not supported.");
+        body = init.body;
+      }
+      return stableRequest(`/api/gmail/proxy${suffix}${parsed.search}`, {
+        method,
+        headers: body ? { "content-type": "application/json" } : undefined,
+        body,
+        signal: init?.signal,
+        cache: "no-store",
+      });
+    }
     let accessToken = await getAccessToken();
     let response: Response;
     try {
@@ -466,7 +495,7 @@ export default function MailPanel({ request, ownerEmail, variant = "compact" }: 
       }
     }
     return response;
-  }, [getAccessToken]);
+  }, [canSend, getAccessToken, isOwner, stableRequest]);
 
   const loadLabels = useCallback(async () => {
     if (!status?.connected) return;
@@ -551,6 +580,7 @@ export default function MailPanel({ request, ownerEmail, variant = "compact" }: 
   }, [variant, status?.connected, loadLabels]);
 
   const connect = () => {
+    if (!isOwner) { setError("Only the TMP owner can connect or authorize Google."); return; }
     setError("");
     setNotice("");
     if (!clientId?.trim()) {
@@ -610,6 +640,7 @@ export default function MailPanel({ request, ownerEmail, variant = "compact" }: 
   };
 
   const disconnect = async () => {
+    if (!isOwner) { setError("Only the TMP owner can disconnect Gmail."); return; }
     if (!window.confirm("Disconnect Gmail from TMP Server? The server-side refresh token will be revoked and removed.")) return;
     setBusy(true);
     setError("");
@@ -644,6 +675,7 @@ export default function MailPanel({ request, ownerEmail, variant = "compact" }: 
 
   const submitCompose = async (event: FormEvent) => {
     event.preventDefault();
+    if (!canSend) { setError("Viewer access is read-only."); return; }
     const cleanRecipient = recipient.trim();
     const cleanSubject = subject.trim();
     if (!isSingleEmailAddress(cleanRecipient)) {
@@ -685,6 +717,7 @@ export default function MailPanel({ request, ownerEmail, variant = "compact" }: 
   };
 
   const toggleStar = async (message: MailMessage) => {
+    if (!canSend) { setError("Viewer access is read-only."); return; }
     const next = !message.starred;
     const apply = (value: boolean) => {
       setMessages(current => current.map(item => item.id === message.id ? { ...item, starred: value } : item));
@@ -754,6 +787,7 @@ export default function MailPanel({ request, ownerEmail, variant = "compact" }: 
   if (variant === "workspace") {
     return <TMPMailWorkspace
       ownerEmail={ownerEmail}
+      role={role}
       status={status}
       statusLoading={statusLoading}
       clientIdReady={Boolean(clientId?.trim())}
@@ -809,7 +843,7 @@ export default function MailPanel({ request, ownerEmail, variant = "compact" }: 
       <div className="mail-hero-copy">
         <p className="eyebrow">PRIVATE SERVER MAIL</p>
         <h1 id="mail-page-title">Mailbox</h1>
-        <p>Read and send mail from your connected Google account, directly in this browser.</p>
+        <p>{canSend ? "Read and send mail through the shared TMP mailbox." : "Read mailbox content through the secure TMP Gmail proxy. Viewer access is read-only."}</p>
       </div>
       <div className="mail-hero-actions">
         {isConnected && <span className="mail-connection-pill"><span aria-hidden="true" /> Gmail connected</span>}
@@ -822,23 +856,25 @@ export default function MailPanel({ request, ownerEmail, variant = "compact" }: 
       <CircleAlert size={19} aria-hidden="true" />
       <div><strong>{isConfigured ? "Gmail is not connected" : "Gmail is not configured"}</strong>
         <p>{status?.error || (isConfigured
-          ? clientId?.trim()
-            ? `Host setup is ready. Select Connect Google and authorize ${ownerEmail || "the Google account for the signed-in TMP Server owner"}.`
-            : "The host is configured, but this dashboard build is missing VITE_GOOGLE_CLIENT_ID. Add it as a GitHub Actions repository variable and redeploy."
+          ? isOwner
+            ? clientId?.trim()
+              ? `Host setup is ready. Select Connect Google and authorize ${ownerEmail || "the configured TMP Gmail account"}.`
+              : "The host is configured, but this dashboard build is missing VITE_GOOGLE_CLIENT_ID. Add it as a GitHub Actions repository variable and redeploy."
+            : "The shared Gmail connection is not active. Ask the TMP owner to connect the authorized Google account. No OAuth credentials are exposed to collaborators."
           : "The host agent has not loaded both Gmail OAuth settings. Configure GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET in its private environment, then restart the service.")}</p>
-        {ownerEmail && <small>TMP Server owner session: {ownerEmail}</small>}
+        {ownerEmail && <small>TMP Server {role} session: {ownerEmail}</small>}
       </div>
-      {isConfigured && <button className="button primary" type="button" onClick={connect} disabled={busy || !clientId?.trim()}><ShieldCheck size={15} /> {busy ? "Waiting for Google…" : "Connect Google"}</button>}
+      {isOwner && isConfigured && <button className="button primary" type="button" onClick={connect} disabled={busy || !clientId?.trim()}><ShieldCheck size={15} /> {busy ? "Waiting for Google…" : "Connect Google"}</button>}
     </div>}
     {!statusLoading && status === null && <div className="mail-status-card mail-status-pending" role="status">
       <CircleAlert size={19} />
       <div>
         <strong>Connection status unavailable</strong>
-        <p>Could not verify Gmail setup. You can try authorising Google again below.</p>
+        <p>Could not verify the shared Gmail connection. {isOwner ? "The owner can try authorising Google again." : "Try Refresh, or ask the TMP owner to verify the connection."}</p>
       </div>
-      <button className="button primary" type="button" onClick={connect} disabled={busy || !clientId?.trim()}>
+      {isOwner && <button className="button primary" type="button" onClick={connect} disabled={busy || !clientId?.trim()}>
         <ShieldCheck size={15} /> {busy ? "Waiting for Google…" : "Re-authorise Google"}
-      </button>
+      </button>}
     </div>}
 
     {error && <div className="mail-feedback mail-feedback-error" role="alert"><CircleAlert size={15} /><span>{error}</span><button type="button" className="mail-feedback-dismiss" aria-label="Dismiss error" onClick={() => setError("")}><X size={14} /></button></div>}
@@ -847,15 +883,17 @@ export default function MailPanel({ request, ownerEmail, variant = "compact" }: 
     {isConnected && <>
       <div className="mail-account-bar"><div className="mail-account-ident"><span className="mail-account-avatar" aria-hidden="true">{(status.email || "G").charAt(0).toUpperCase()}</span><span><strong>{status.email || "Connected Google account"}</strong><small>Connected securely through TMP Server</small></span></div>
       <div className="mail-account-actions">
-  	<button type="button" className="button secondary" onClick={() => { setReplyThread(null); setRecipient(""); setSubject(""); setBody(""); setComposeOpen(true); setSelected(null); setError(""); }}>
-    	  <MailPlus size={14} /> Compose
-  	</button>
-  	<button type="button" className="button secondary" onClick={connect} disabled={busy}>
-    	  <ShieldCheck size={14} /> Re-authorise Google
-  	</button>
-  	<button type="button" className="mail-disconnect" onClick={() => void disconnect()} disabled={busy}>
-   	  Disconnect
-  	</button>
+        {canSend && <button type="button" className="button secondary" onClick={() => { setReplyThread(null); setRecipient(""); setSubject(""); setBody(""); setComposeOpen(true); setSelected(null); setError(""); }}>
+          <MailPlus size={14} /> Compose
+        </button>}
+        {isOwner && <>
+          <button type="button" className="button secondary" onClick={connect} disabled={busy}>
+            <ShieldCheck size={14} /> Re-authorise Google
+          </button>
+          <button type="button" className="mail-disconnect" onClick={() => void disconnect()} disabled={busy}>
+            Disconnect
+          </button>
+        </>}
       </div>
       </div>
 
@@ -864,18 +902,18 @@ export default function MailPanel({ request, ownerEmail, variant = "compact" }: 
           <button type="button" className={`mail-nav-item ${folder === "INBOX" ? "active" : ""}`} aria-current={folder === "INBOX" ? "page" : undefined} onClick={() => chooseFolder("INBOX")}><Inbox size={17} /><span>Inbox</span></button>
           <button type="button" className={`mail-nav-item ${folder === "SENT" ? "active" : ""}`} aria-current={folder === "SENT" ? "page" : undefined} onClick={() => chooseFolder("SENT")}><Send size={16} /><span>Sent</span></button>
           <button type="button" className={`mail-nav-item ${folder === "STARRED" ? "active" : ""}`} aria-current={folder === "STARRED" ? "page" : undefined} onClick={() => chooseFolder("STARRED")}><Star size={16} /><span>Starred</span></button>
-          <div className="mail-nav-note"><ShieldCheck size={14} /><span>Read messages and send email. Opening a message only changes its local emphasis; Gmail labels are unchanged. Delete/archive controls are not enabled.</span></div>
+          <div className="mail-nav-note"><ShieldCheck size={14} /><span>{canSend ? "Read messages, send email, and use supported star actions. Opening a message only changes its local emphasis; Gmail labels are unchanged." : "Read-only shared mailbox. Opening a message changes only its local emphasis; no Gmail labels are modified."} Delete/archive controls are not enabled.</span></div>
         </nav>
 
         <div className="mail-content panel">
-          {composeOpen ? <form className="mail-compose" onSubmit={submitCompose} aria-labelledby="mail-compose-title">
+          {composeOpen && canSend ? <form className="mail-compose" onSubmit={submitCompose} aria-labelledby="mail-compose-title">
             <div className="mail-pane-heading"><div><p className="eyebrow">NEW MESSAGE</p><h2 id="mail-compose-title">Compose</h2></div><button type="button" className="icon-button" aria-label="Close compose" onClick={() => setComposeOpen(false)}><X size={17} /></button></div>
             <label className="mail-compose-field">To<input type="email" required value={recipient} onChange={event => setRecipient(event.target.value)} placeholder="name@example.com" autoComplete="email" /></label>
             <label className="mail-compose-field">Subject<input value={subject} onChange={event => setSubject(event.target.value)} maxLength={998} placeholder="Subject" /></label>
             <label className="mail-compose-field mail-compose-body">Message<textarea value={body} onChange={event => setBody(event.target.value)} rows={12} placeholder="Write a plain-text message…" /></label>
             <div className="mail-compose-footer"><span>Plain text only · one recipient</span><button className="button primary" type="submit" disabled={busy}><Send size={14} /> {busy ? "Sending…" : "Send"}</button></div>
           </form> : selected ? <article className="mail-reading" aria-labelledby="mail-reading-subject">
-            <div className="mail-reading-toolbar"><button type="button" className="mail-back" onClick={() => setSelected(null)}><ArrowLeft size={15} /> Back to {folder === "INBOX" ? "Inbox" : folder === "SENT" ? "Sent" : "Starred"}</button><span style={{ display: "flex", gap: 8, alignItems: "center" }}><button type="button" className="button secondary" onClick={() => startReply(selected)}><Reply size={14} /> Reply</button><button type="button" className="icon-button" aria-label={selected.starred ? "Remove star" : "Star message"} style={{ color: selected.starred ? "#f4b400" : undefined }} onClick={() => void toggleStar(selected)}><Star size={16} fill={selected.starred ? "currentColor" : "none"} /></button><span>{formatDate(selected.date)}</span></span></div>
+            <div className="mail-reading-toolbar"><button type="button" className="mail-back" onClick={() => setSelected(null)}><ArrowLeft size={15} /> Back to {folder === "INBOX" ? "Inbox" : folder === "SENT" ? "Sent" : "Starred"}</button><span style={{ display: "flex", gap: 8, alignItems: "center" }}>{canSend && <><button type="button" className="button secondary" onClick={() => startReply(selected)}><Reply size={14} /> Reply</button><button type="button" className="icon-button" aria-label={selected.starred ? "Remove star" : "Star message"} style={{ color: selected.starred ? "#f4b400" : undefined }} onClick={() => void toggleStar(selected)}><Star size={16} fill={selected.starred ? "currentColor" : "none"} /></button></>}<span>{formatDate(selected.date)}</span></span></div>
             <h2 id="mail-reading-subject" className="mail-reading-subject">{selected.subject}</h2>
             <div className="mail-message-meta"><span className="mail-sender-avatar" aria-hidden="true">{selected.sender.charAt(0).toUpperCase()}</span><div><strong>{selected.sender}</strong>{selected.recipient && <small>to {selected.recipient}</small>}</div><time dateTime={selected.date || undefined}>{formatDate(selected.date)}</time></div>
             {selected.html ? <iframe title="Message content" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerPolicy="no-referrer" srcDoc={emailFrameDoc(selected.html)} style={{ width: "100%", height: "70vh", border: 0, background: "#fff", borderRadius: 8 }} /> : <div className="mail-message-body">{selected.plainText ? selected.plainText : <span className="mail-no-body">This message has no readable content.</span>}</div>}
@@ -886,7 +924,7 @@ export default function MailPanel({ request, ownerEmail, variant = "compact" }: 
               {listLoading ? <div className="mail-empty"><LoaderCircle size={21} className="mail-spin" /><p>Loading messages from Google…</p></div>
                 : error && !messages.length ? <div className="mail-empty"><CircleAlert size={22} /><p>Messages could not be loaded. Review the alert above or retry.</p><button className="button secondary" type="button" onClick={() => void loadMessages(folder, activeQuery)}>Try again</button></div>
                   : messages.length ? messages.map(message => <button className={`mail-message-row ${message.unread ? "unread" : ""}`} type="button" key={message.id} onClick={() => openMessage(message)} aria-label={`Read ${message.subject} from ${message.sender}`}>
-                    <span className="mail-row-icon" aria-hidden="true"><Mail size={16} /></span><span className="mail-row-main"><strong>{message.sender}</strong><span className="mail-row-subject">{message.subject}</span><span className="mail-row-preview">{message.plainText.replace(/\s+/g, " ").slice(0, 150)}</span></span><span role="button" tabIndex={0} aria-label={message.starred ? "Remove star" : "Star message"} style={{ color: message.starred ? "#f4b400" : undefined, display: "inline-flex", padding: 4, cursor: "pointer" }} onClick={event => { event.stopPropagation(); void toggleStar(message); }} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); void toggleStar(message); } }}><Star size={16} fill={message.starred ? "currentColor" : "none"} /></span><time dateTime={message.date || undefined}>{formatDate(message.date, true)}</time><ChevronRight size={15} className="mail-row-chevron" aria-hidden="true" />
+                    <span className="mail-row-icon" aria-hidden="true"><Mail size={16} /></span><span className="mail-row-main"><strong>{message.sender}</strong><span className="mail-row-subject">{message.subject}</span><span className="mail-row-preview">{message.plainText.replace(/\s+/g, " ").slice(0, 150)}</span></span>{canSend && <span role="button" tabIndex={0} aria-label={message.starred ? "Remove star" : "Star message"} style={{ color: message.starred ? "#f4b400" : undefined, display: "inline-flex", padding: 4, cursor: "pointer" }} onClick={event => { event.stopPropagation(); void toggleStar(message); }} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); void toggleStar(message); } }}><Star size={16} fill={message.starred ? "currentColor" : "none"} /></span>}<time dateTime={message.date || undefined}>{formatDate(message.date, true)}</time><ChevronRight size={15} className="mail-row-chevron" aria-hidden="true" />
                   </button>)
                     : <div className="mail-empty"><Mail size={25} /><strong>{activeQuery ? "No matching messages" : `No messages in ${folder === "INBOX" ? "Inbox" : folder === "SENT" ? "Sent" : "Starred"}`}</strong><p>{activeQuery ? "Try different search terms or clear the search." : "When messages are available, they will appear here."}</p></div>}
             </div>
