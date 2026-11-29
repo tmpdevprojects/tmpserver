@@ -186,6 +186,17 @@ def _schema(db: sqlite3.Connection) -> None:
             blocked_until INTEGER NOT NULL DEFAULT 0
         );
     """)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        user_columns = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
+        if "mfa_email" not in user_columns:
+            db.execute("ALTER TABLE users ADD COLUMN mfa_email INTEGER NOT NULL DEFAULT 0")
+        if "invited_by" not in user_columns:
+            db.execute("ALTER TABLE users ADD COLUMN invited_by TEXT")
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
 
 def _public_user(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:

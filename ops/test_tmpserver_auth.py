@@ -1,6 +1,8 @@
 import os
+import sqlite3
 import tempfile
 import unittest
+from pathlib import Path
 
 _TEMP_DB = tempfile.TemporaryDirectory(prefix="tmpserver-auth-test-")
 os.environ["TMP_AUTH_DB"] = os.path.join(_TEMP_DB.name, "auth.sqlite3")
@@ -20,6 +22,45 @@ class SharedAuthTests(unittest.TestCase):
 
     def bootstrap(self):
         return auth.bootstrap_owner("owner@example.com", "owner@example.com", "a-long-test-password-123")
+
+    def test_legacy_schema_migrates_optional_mfa_off_and_allows_password_login(self):
+        original_db_path = auth.DB_PATH
+        password = "legacy-owner-password-123"
+        with tempfile.TemporaryDirectory(prefix="tmpserver-legacy-auth-") as temp_dir:
+            auth.DB_PATH = Path(temp_dir) / "auth.sqlite3"
+            try:
+                salt, digest = auth._password_record(password)
+                with sqlite3.connect(auth.DB_PATH) as db:
+                    db.execute("""
+                        CREATE TABLE users (
+                            id TEXT PRIMARY KEY,
+                            email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                            role TEXT NOT NULL,
+                            password_salt TEXT NOT NULL,
+                            password_hash TEXT NOT NULL,
+                            failed_attempts INTEGER NOT NULL DEFAULT 0,
+                            lockout_until INTEGER NOT NULL DEFAULT 0,
+                            disabled INTEGER NOT NULL DEFAULT 0,
+                            created_at INTEGER NOT NULL
+                        )
+                    """)
+                    db.execute(
+                        "INSERT INTO users(id,email,role,password_salt,password_hash,created_at) VALUES(?,?,?,?,?,?)",
+                        ("legacy-owner", "owner@example.com", "owner", salt, digest, auth._now()),
+                    )
+
+                with auth._db() as db:
+                    columns = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
+                    owner = db.execute("SELECT * FROM users WHERE id='legacy-owner'").fetchone()
+                self.assertIn("mfa_email", columns)
+                self.assertIn("invited_by", columns)
+                self.assertFalse(bool(owner["mfa_email"]))
+                result = auth.authenticate_password("owner@example.com", password, "198.51.100.23")
+                self.assertTrue(result["ok"])
+                self.assertFalse(result["mfaRequired"])
+                self.assertEqual(auth.session_user(result["token"])["id"], "legacy-owner")
+            finally:
+                auth.DB_PATH = original_db_path
 
     def test_owner_bootstrap_is_one_time_and_password_hash_is_not_plaintext(self):
         owner = self.bootstrap()
