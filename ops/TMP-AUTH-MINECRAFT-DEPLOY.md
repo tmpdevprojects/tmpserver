@@ -45,6 +45,15 @@ curl -fsS --max-time 5 \
 
 If the service is not `active`, or either request fails, stop and inspect only relevant service status/journal messages; do not print `/etc/tmpserver/host-agent.env`. Do not change Minecraft Compose, plugin/world ownership, Cloud data, the HDD, or the private digest sender as part of this rollout.
 
+After installing the diagnostic update, if sign-in still fails, reproduce it once and inspect only the sanitized auth markers:
+
+```bash
+sudo journalctl -u tmpserver-host-agent --since "5 minutes ago" --no-pager -o cat \
+  | grep 'tmpserver-auth: failure' | tail -20
+```
+
+These markers contain only a fixed auth route and exception class; they do not include the exception message, request body, email, password, or verification code. If no marker appears, the running host agent has not installed this diagnostic revision or the request did not reach its auth handler.
+
 ## 4. Optional email 2FA
 
 Email 2FA is optional for the owner account only. Collaborators cannot manage account-security settings, so their sign-ins use their individual passwords without email 2FA. To make owner 2FA available, configure the host agent's private systemd environment with the already-approved secure SMTP provider and these variable names: `TMP_AUTH_SMTP_HOST`, `TMP_AUTH_SMTP_PORT`, `TMP_AUTH_SMTP_SECURITY` (`starttls` or `ssl`), `TMP_AUTH_SMTP_USER`, `TMP_AUTH_SMTP_PASSWORD`, and optionally `TMP_AUTH_SMTP_FROM`. Keep values only in the private host environment, never in GitHub Actions, the browser build, source control, or chat. Do not print the environment file. The UI reports whether the required settings are present; owner 2FA changes to enabled only after delivery and code verification succeed.

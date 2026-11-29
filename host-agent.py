@@ -1789,7 +1789,22 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as error:
                 self.send_json(400, {"error": str(error)[:200]})
                 return
-            except Exception:
+            except Exception as error:
+                auth_route = parsed.path.removeprefix("/api/auth/")
+                if auth_route not in {
+                    "login", "login/verify", "logout", "bootstrap", "recovery/owner",
+                    "recovery/request", "recovery/complete", "invitations/accept",
+                    "mfa/start", "mfa/verify", "mfa/disable", "invitations",
+                    "invitations/revoke", "users/role", "users/remove",
+                }:
+                    auth_route = "other"
+                exception_type = type(error).__name__
+                if not exception_type.isidentifier():
+                    exception_type = "Exception"
+                print(f"tmpserver-auth: failure route={auth_route} exception={exception_type}", flush=True)
+                if parsed.path == "/api/auth/login":
+                    self.send_json(503, {"error": "TMP sign-in is temporarily unavailable. This server error does not tell us whether the password was correct."})
+                    return
                 self.send_json(503, {"error": "TMP account security storage or mail delivery is unavailable."})
                 return
             self.send_json(404, {"error": "Authentication route not found."})
