@@ -7,7 +7,7 @@ Checked items record evidence from repository code, Cloudflare settings, documen
 - [x] Keep `tmpserver.com` as the admin panel, `api.tmpserver.com` as host-agent API, and `play.tmpserver.com` as Minecraft domain.
 - [x] Make the dedicated TMP Mail site span the full browser width from mobile through desktop, with fluid responsive spacing and no centered max-width cap; leave the compact mail client on `tmpserver.com` unchanged. The dedicated stylesheet is now loaded only by the mail subdomain page.
 - [x] Keep live metrics based on authenticated host telemetry and separate browser-local manual service/site states from actual host operations.
-- [x] Keep the OS label exactly `TMP x Triumphant OS v27.13.0`.
+- [x] Derive the TMP x Triumphant OS release label from its host release marker or TMP-branded `/etc/os-release` metadata; Overview, Settings, and Diagnostics now display the host-agent value instead of a frontend constant. The fallback explicitly says the version is unavailable rather than inventing or pinning one. The latest host-agent build must still be pulled and the service restarted on the Linux host before this repository change is live there.
 
 ## Cloud and file handling
 - [x] Support arbitrary Cloud file types up to 20 GB per file, enforced in the browser and host agent with bounded sequential 64 MiB chunks; accept multiple selected files and show per-file progress/errors.
