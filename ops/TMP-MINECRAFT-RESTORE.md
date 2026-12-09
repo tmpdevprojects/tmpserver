@@ -2,7 +2,7 @@
 
 Each snapshot contains the Minecraft `data/` directory and `/opt/tmpserver/minecraft/compose.yml`. It can restore the Minecraft service on a working Linux installation with Docker Compose. It is **not** a bootable system image and does not include the operating system, TMP Server dashboard, Cloudflare tunnel configuration, credentials, email configuration, or unrelated Cloud files.
 
-The snapshot command writes only under `/opt/tmpserver/cloud/minecraft-snapshots`, and only after confirming HDD UUID `7A404FAD470CB2A3` at `/mnt/tmpserver-hdd` plus the exact bind from `/mnt/tmpserver-hdd/tmpserver-cloud` to `/opt/tmpserver/cloud`. It does not format, repartition, erase, migrate, overwrite earlier snapshots, or prune the HDD. It leaves the existing rolling `minecraft-latest.tar.gz` backup alone.
+The snapshot command writes only under `/opt/tmpserver/cloud/minecraft-snapshots`, and only after confirming the user-confirmed HDD UUID `4C52C2D352C2C146` at `/mnt/tmpserver-hdd` plus the exact bind from `/mnt/tmpserver-hdd/tmpserver-cloud` to `/opt/tmpserver/cloud`. It does not format, repartition, erase, migrate, overwrite earlier snapshots, or prune the HDD. It leaves the existing rolling `minecraft-latest.tar.gz` backup alone.
 
 ## Install the snapshot command and timer
 

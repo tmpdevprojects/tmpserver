@@ -6,7 +6,7 @@ DATA="$ROOT/data"
 HDD_MOUNT=/mnt/tmpserver-hdd
 HDD_CLOUD="$HDD_MOUNT/tmpserver-cloud"
 CLOUD=/opt/tmpserver/cloud
-HDD_UUID=7A404FAD470CB2A3
+HDD_UUID=4C52C2D352C2C146
 BACKUP="$CLOUD/minecraft-latest.tar.gz"
 
 fail() {
