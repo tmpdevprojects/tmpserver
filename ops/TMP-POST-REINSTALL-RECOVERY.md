@@ -109,15 +109,16 @@ The two `stat` identity values must match. The first mount must be backed by the
 
 ## 3. Restore Docker Compose and start the existing Minecraft world
 
-Install the Compose plugin if it is missing:
+The Linux host reported that `docker-compose-plugin` is unavailable from its current apt sources. Do not repeat that install attempt or remove/replace the current Docker Engine packages. First collect package and architecture details without changing the daemon. Docker's Compose plugin is available through Docker's repository or as a manual CLI plugin; manual installation does not auto-update. See the [official Compose plugin instructions](https://docs.docker.com/compose/install/linux/) and [Debian Docker package conflict notes](https://docs.docker.com/engine/install/debian/).
 
 ```bash
-sudo apt-get update
-sudo apt-get install -y docker-compose-plugin
-sudo docker compose version
+docker --version
+dpkg --print-architecture
+dpkg-query -W -f='${binary:Package} ${Version}\n' docker.io docker-ce docker-ce-cli docker-compose-plugin docker-compose 2>/dev/null || true
+apt-cache policy docker-compose-plugin docker-compose
 ```
 
-Confirm that the current world and Compose file still exist, and check that the Compose definition points to the existing `/data` directory, uses a restart policy, and publishes Bedrock on both TCP and UDP. This parser prints only safe service fields; it never prints environment values:
+Use those results to choose a Compose plugin build compatible with the installed Docker CLI and host architecture. If using the official manual installation, install only the Compose CLI plugin under `/usr/local/lib/docker/cli-plugins/docker-compose`; do not replace `docker`, `dockerd`, or containerd. Verify with `docker compose version` before continuing. Then confirm that the current world and Compose file still exist, and that Compose points to the existing `/data` directory, uses a restart policy, and publishes Bedrock on both TCP and UDP. This parser prints only safe service fields; it never prints environment values:
 
 ```bash
 sudo test -f /opt/tmpserver/minecraft/data/world/level.dat
