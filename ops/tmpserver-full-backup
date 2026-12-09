@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""Encrypted, non-destructive TMP Server file backup; see tmpserver-full-backup.md."""
+import argparse
+import datetime as dt
+import hashlib
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+import urllib.parse
+
+UUID = '4C52C2D352C2C146'
+HDD = '/mnt/tmpserver-hdd'
+HDD_CLOUD = HDD + '/tmpserver-cloud'
+CLOUD = '/opt/tmpserver/cloud'
+DEST = 'tmpserver-full-backups'
+KEYDIR = '/etc/tmpserver-full-backup'
+KEY = KEYDIR + '/backup.key'
+AUTH = os.environ.get('TMP_FULL_BACKUP_AUTH_DB', '/var/lib/tmpserver-auth/auth.sqlite3')
+SNAP = 'minecraft-snapshots'
+MAX_SNAPSHOT_AGE = 26 * 60 * 60
+# File content outside these paths is selected from all local block-backed filesystems.
+EXCLUDED = ('/proc', '/sys', '/dev', '/run', '/tmp', '/mnt', '/media', '/snap',
+            '/lost+found', CLOUD, '/opt/tmpserver/minecraft/data', KEYDIR,
+            '/var/lib/docker', '/var/lib/containerd', '/var/cache', '/var/log')
+VIRTUAL_FS = {'proc', 'sysfs', 'devtmpfs', 'devpts', 'tmpfs', 'cgroup', 'cgroup2',
+              'securityfs', 'pstore', 'bpf', 'debugfs', 'tracefs', 'configfs',
+              'fusectl', 'mqueue', 'hugetlbfs', 'autofs', 'binfmt_misc', 'ramfs',
+              'efivarfs', 'nsfs', 'rpc_pipefs'}
+NAME_RE = re.compile(r'^minecraft-\d{8}T\d{6}[+-]\d{4}\.tar\.gz$')
+
+class Refusal(Exception):
+    pass
+
+def require(condition, message):
+    if not condition:
+        raise Refusal(message)
+
+def excluded(path):
+    return any(path == p or path.startswith(p + '/') for p in EXCLUDED)
+
+def command(*args, timeout=30):
+    return subprocess.run(args, check=True, text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=timeout).stdout.strip()
+
+def row(target):
+    lines = command('findmnt', '-rn', '-M', target, '-o', 'TARGET,SOURCE,FSTYPE,MAJ:MIN').splitlines()
+    rows = [line.split() for line in lines if len(line.split()) == 4 and line.split()[2] != 'autofs']
+    require(len(rows) == 1 and rows[0][0] == target, 'missing, stacked, or invalid mount: ' + target)
+    return rows[0]
+
+def verify_cloud():
+    hdd = row(HDD)
+    source = hdd[1].split('[', 1)[0]
+    require(source.startswith('/dev/'), 'HDD mount is not backed by a block device')
+    actual_uuid = command('blkid', '-s', 'UUID', '-o', 'value', source).upper()
+    require(actual_uuid == UUID, 'HDD UUID does not match the required UUID')
+    require(hdd[2] in {'fuseblk', 'ntfs', 'ntfs3'} and
+            command('blkid', '-s', 'TYPE', '-o', 'value', source).lower() == 'ntfs',
+            'the mounted HDD is not the expected NTFS filesystem')
+    cloud = row(CLOUD)
+    require(cloud[3] == hdd[3], 'Cloud bind is not on the verified HDD')
+    a, b = os.stat(HDD_CLOUD), os.stat(CLOUD)
+    require(stat.S_ISDIR(a.st_mode) and (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino),
+            'Cloud bind and HDD directory are not the same inode')
+    return b
+
+def activate_cloud():
+    try:
+        verify_cloud()
+        return
+    except (Refusal, OSError, subprocess.SubprocessError):
+        pass
+    require(os.path.exists('/dev/disk/by-uuid/' + UUID), 'required HDD UUID is not present')
+    for path in (HDD, CLOUD):
+        unit = command('systemd-escape', '--path', '--suffix=mount', path)
+        # An absent or failed unit is left for the operator to inspect; never rewrite mount configuration.
+        subprocess.run(['systemctl', 'start', unit], check=True, timeout=120)
+    verify_cloud()
+
+def check_root_directory(path):
+    s = os.lstat(path)
+    require(stat.S_ISDIR(s.st_mode) and s.st_uid == 0 and not (s.st_mode & 0o077),
+            path + ' must be a root-owned, non-symlink directory with mode 0700')
+
+def init_key():
+    try:
+        os.mkdir(KEYDIR, 0o700)
+    except FileExistsError:
+        pass
+    check_root_directory(KEYDIR)
+    fd = os.open(KEY, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            out.write(secrets.token_hex(32).encode('ascii') + b'\n')
+            out.flush()
+            os.fsync(out.fileno())
+    except BaseException:
+        # A partially created key is deliberately never replaced automatically.
+        raise
+    print('Created root-only recovery key at ' + KEY + '. Back it up securely off both server and HDD.')
+
+def open_key():
+    check_root_directory(KEYDIR)
+    fd = os.open(KEY, os.O_RDONLY | os.O_NOFOLLOW)
+    s = os.fstat(fd)
+    require(stat.S_ISREG(s.st_mode) and s.st_uid == 0 and s.st_nlink == 1 and not (s.st_mode & 0o077),
+            'key must be a root-owned regular file, with mode 0600 and one link')
+    key = os.read(fd, 1000)
+    require(re.fullmatch(rb'[0-9a-f]{64}\n', key) is not None, 'key has an unexpected format')
+    os.lseek(fd, 0, os.SEEK_SET)
+    return fd
+
+def open_dir_at(parent, name):
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+
+def verify_pinned(cloud_fd, dest_fd=None):
+    c = verify_cloud()
+    f = os.fstat(cloud_fd)
+    require((c.st_dev, c.st_ino) == (f.st_dev, f.st_ino), 'opened Cloud mount changed')
+    if dest_fd is not None:
+        d = os.stat(DEST, dir_fd=cloud_fd, follow_symlinks=False)
+        pinned = os.fstat(dest_fd)
+        require(stat.S_ISDIR(d.st_mode) and (d.st_dev, d.st_ino) == (pinned.st_dev, pinned.st_ino)
+                and d.st_dev == f.st_dev, 'backup directory changed or is on another filesystem')
+
+def sha_fd(fd):
+    os.lseek(fd, 0, os.SEEK_SET)
+    h = hashlib.sha256()
+    while True:
+        buf = os.read(fd, 1024 * 1024)
+        if not buf:
+            break
+        h.update(buf)
+    os.lseek(fd, 0, os.SEEK_SET)
+    return h.hexdigest()
+
+def open_snapshot(cloud_fd):
+    sfd = open_dir_at(cloud_fd, SNAP)
+    try:
+        require(os.fstat(sfd).st_dev == os.fstat(cloud_fd).st_dev, 'snapshot directory is on another filesystem')
+        choices = []
+        for name in os.listdir(sfd):
+            if NAME_RE.fullmatch(name):
+                s = os.stat(name, dir_fd=sfd, follow_symlinks=False)
+                if stat.S_ISREG(s.st_mode):
+                    choices.append((s.st_mtime, name))
+        require(choices, 'no existing Minecraft snapshot; run the existing snapshot process first')
+        modified, name = max(choices)
+        require(-300 <= time.time() - modified <= MAX_SNAPSHOT_AGE, 'latest Minecraft snapshot is stale or has a future timestamp')
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=sfd)
+        cs = os.open(name + '.sha256', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=sfd)
+        try:
+            require(stat.S_ISREG(os.fstat(fd).st_mode) and stat.S_ISREG(os.fstat(cs).st_mode), 'snapshot files must be regular files')
+            raw = os.read(cs, 1024)
+            match = re.fullmatch(rb'([0-9a-fA-F]{64})  (.+)\n', raw)
+            require(match and os.fsdecode(match.group(2)) == name, 'Minecraft snapshot checksum file is invalid')
+            digest = sha_fd(fd)
+            require(digest == match.group(1).decode('ascii').lower(), 'Minecraft snapshot checksum failed')
+            subprocess.run(['tar', '-tzf', '/proc/self/fd/' + str(fd)], pass_fds=(fd,),
+                           stdout=subprocess.DEVNULL, check=True)
+            return fd, name, digest
+        except BaseException:
+            os.close(fd)
+            raise
+        finally:
+            os.close(cs)
+    finally:
+        os.close(sfd)
+
+def unescape_mount(s):
+    return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), s)
+
+def allowed_mounts():
+    # The explicit root source covers local block filesystems, not removable/network mounts.
+    # Unrecognized filesystem mounts outside the excluded trees cause a refusal rather than silent omission.
+    result, blocked = {'/'}, set()
+    root_dev = None
+    with open('/proc/self/mountinfo', encoding='utf-8') as f:
+        entries = [line.rstrip('\n').split() for line in f]
+    for parts in entries:
+        pos = parts.index('-')
+        mount = unescape_mount(parts[4])
+        if mount == '/':
+            root_dev = parts[2]
+            break
+    require(root_dev is not None, 'cannot identify root filesystem')
+    for parts in entries:
+        pos = parts.index('-')
+        mount, device, kind, source = unescape_mount(parts[4]), parts[2], parts[pos+1], unescape_mount(parts[pos+2])
+        if mount == '/' or excluded(mount):
+            continue
+        if kind in VIRTUAL_FS:
+            blocked.add(mount)
+            continue
+        if device == root_dev:
+            raise Refusal('same-device bind mount or subvolume needs an explicit backup plan: ' + mount)
+        require(source.startswith('/dev/'), 'unsupported non-local mount outside exclusions: ' + mount)
+        result.add(mount)
+    return result, blocked
+
+def scan_and_snapshot(stage, allowed, blocked, root='/'):
+    # Enumerate first and feed tar an explicit list. Database originals/sidecars are replaced by
+    # SQLite online backups made in root-only /run, so WAL commits are included.
+    items, databases = [], []
+    def visit(path):
+        if excluded(path):
+            return
+        s = os.lstat(path)
+        if stat.S_ISDIR(s.st_mode):
+            # Do not silently cross virtual, network, or redundant bind mounts.
+            if path in blocked or (path != '/' and os.path.ismount(path) and path not in allowed):
+                return
+            items.append(path)
+            with os.scandir(path) as it:
+                for entry in it:
+                    visit(os.path.join(path, entry.name))
+        elif stat.S_ISREG(s.st_mode):
+            with open(path, 'rb', buffering=0) as f:
+                header = f.read(16)
+            if header == b'SQLite format 3\x00':
+                databases.append(path)
+            elif path.endswith(('.sqlite', '.sqlite3')) and s.st_size == 0:
+                raise Refusal('empty SQLite-named file cannot be safely snapshotted: ' + path)
+            items.append(path)
+        else:
+            items.append(path)  # symlinks, devices and special entries; GNU tar stores their metadata
+    visit(root)
+    require(os.path.normpath(AUTH) in databases, 'expected auth SQLite database was not found on a selected local filesystem')
+    suppressed = set(databases)
+    for path in databases:
+        suppressed.update(path + suffix for suffix in ('-wal', '-shm', '-journal'))
+    items = [p for p in items if p not in suppressed]
+    staged = []
+    for path in databases:
+        target = os.path.join(stage, 'db-system', path.lstrip('/'))
+        os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+        source = sqlite3.connect('file:' + urllib.parse.quote(path, safe='/') + '?mode=ro', uri=True, timeout=30)
+        dest = sqlite3.connect(target, timeout=30)
+        try:
+            source.backup(dest, pages=256, sleep=0.1)
+            result = dest.execute('PRAGMA quick_check').fetchall()
+            require(result == [('ok',)], 'SQLite quick_check failed: ' + path)
+        finally:
+            dest.close()
+            source.close()
+        s = os.stat(path, follow_symlinks=False)
+        os.chmod(target, stat.S_IMODE(s.st_mode))
+        os.chown(target, s.st_uid, s.st_gid)
+        staged.append(target)
+    return items, staged, len(databases)
+
+def scan_cloud(stage, cloudfd):
+    """Use the pinned Cloud directory, excluding only our outputs and Minecraft copies."""
+    base = '/proc/self/fd/' + str(cloudfd)
+    skip = {DEST, SNAP, 'minecraft-latest.tar.gz', 'minecraft-latest.tar.gz.sha256'}
+    with open('/proc/self/mountinfo', encoding='utf-8') as mounts:
+        for line in mounts:
+            mount = unescape_mount(line.split()[4])
+            if mount.startswith(CLOUD + '/'):
+                rel = mount[len(CLOUD) + 1:]
+                require(rel.split('/', 1)[0] in skip, 'nested mount in Cloud data: ' + rel)
+    items, databases = [], []
+    def visit(rel):
+        if rel and rel.split('/', 1)[0] in skip:
+            return
+        path = base + ('/' + rel if rel else '')
+        s = os.lstat(path) if rel else os.fstat(cloudfd)
+        require(s.st_dev == os.fstat(cloudfd).st_dev, 'nested mount in Cloud data: ' + rel)
+        items.append(rel or '.')
+        if stat.S_ISDIR(s.st_mode):
+            with os.scandir(path) as it:
+                for entry in it:
+                    visit(rel + '/' + entry.name if rel else entry.name)
+        elif stat.S_ISREG(s.st_mode):
+            with open(path, 'rb', buffering=0) as f:
+                header = f.read(16)
+            if header == b'SQLite format 3\x00':
+                databases.append(rel)
+            elif rel.endswith(('.sqlite', '.sqlite3')) and s.st_size == 0:
+                raise Refusal('empty SQLite-named Cloud file cannot be safely snapshotted: ' + rel)
+    visit('')
+    suppressed = set(databases)
+    for rel in databases:
+        suppressed.update(rel + suffix for suffix in ('-wal', '-shm', '-journal'))
+    items = [rel for rel in items if rel not in suppressed]
+    staged = []
+    for rel in databases:
+        target = os.path.join(stage, 'db-cloud', rel)
+        os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+        path = base + '/' + rel
+        source = sqlite3.connect('file:' + urllib.parse.quote(path, safe='/') + '?mode=ro', uri=True, timeout=30)
+        dest = sqlite3.connect(target, timeout=30)
+        try:
+            source.backup(dest, pages=256, sleep=0.1)
+            require(dest.execute('PRAGMA quick_check').fetchall() == [('ok',)],
+                    'SQLite quick_check failed in Cloud: ' + rel)
+        finally:
+            dest.close()
+            source.close()
+        s = os.stat(path, follow_symlinks=False)
+        os.chmod(target, stat.S_IMODE(s.st_mode))
+        os.chown(target, s.st_uid, s.st_gid)
+        staged.append(target)
+    return items, staged, len(databases)
+
+def create_list(stage, name, items, strip_root=False):
+    filename = os.path.join(stage, name)
+    with open(filename, 'wb') as f:
+        for path in items:
+            f.write(os.fsencode((path.lstrip('/') or '.') if strip_root else path) + b'\0')
+    return filename
+
+def metadata(stage):
+    root = os.path.join(stage, 'metadata')
+    os.mkdir(root, 0o700)
+    files = []
+    for name, args in (
+        ('packages.tsv', ['dpkg-query', '-W', '-f=${binary:Package}\t${Version}\t${Architecture}\t${Status}\n']),
+        ('enabled-units.txt', ['systemctl', 'list-unit-files', '--state=enabled', '--no-pager', '--no-legend']),
+        ('mounts.txt', ['findmnt', '-rn', '-o', 'TARGET,SOURCE,FSTYPE,OPTIONS']),
+    ):
+        data = command(*args, timeout=90)
+        path = os.path.join(root, name)
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(data + '\n')
+        files.append(path)
+    return files
+
+def make_temp(destfd, name):
+    return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=destfd)
+
+def run_gpg_encrypt(source, outfd, keyfd, home):
+    os.lseek(keyfd, 0, os.SEEK_SET)
+    args = ['gpg', '--homedir', home, '--batch', '--yes', '--no-symkey-cache', '--pinentry-mode', 'loopback',
+            '--passphrase-fd', str(keyfd), '--symmetric', '--cipher-algo', 'AES256',
+            '--s2k-mode', '3', '--s2k-digest-algo', 'SHA256', '--output', '-']
+    subprocess.run(args, stdin=source, stdout=outfd, pass_fds=(keyfd,), check=True)
+    os.fsync(outfd)
+
+def encrypt_tar(args, runfd, name, keyfd, home, pass_fds=()):
+    tar = subprocess.Popen(args, stdout=subprocess.PIPE, pass_fds=pass_fds)
+    try:
+        out = make_temp(runfd, name)
+        try:
+            run_gpg_encrypt(tar.stdout, out, keyfd, home)
+        finally:
+            os.close(out)
+    finally:
+        tar.stdout.close()
+        status = tar.wait()
+    require(status == 0, 'tar failed or a source file changed while being read')
+
+def verify_gpg_tar(destfd, name, keyfd, home):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=destfd)
+    try:
+        os.lseek(keyfd, 0, os.SEEK_SET)
+        decrypt = subprocess.Popen(['gpg', '--homedir', home, '--batch', '--no-symkey-cache',
+                                    '--pinentry-mode', 'loopback', '--passphrase-fd', str(keyfd),
+                                    '--decrypt'], stdin=fd, stdout=subprocess.PIPE, pass_fds=(keyfd,))
+        check = subprocess.run(['tar', '-tzf', '-'], stdin=decrypt.stdout, stdout=subprocess.DEVNULL)
+        decrypt.stdout.close()
+        status = decrypt.wait()
+        require(status == 0 and check.returncode == 0, 'decrypt or archive integrity verification failed')
+        return sha_fd(fd)
+    finally:
+        os.close(fd)
+
+def rename_noreplace(dirfd, old, new):
+    source = os.stat(old, dir_fd=dirfd, follow_symlinks=False)
+    require(stat.S_ISREG(source.st_mode), 'backup publication source is not a regular file')
+    # An atomic hard link fails if the destination exists. ntfs-3g supports
+    # hard links; not every FUSE filesystem supports renameat2 NOREPLACE.
+    os.link(old, new, src_dir_fd=dirfd, dst_dir_fd=dirfd, follow_symlinks=False)
+    os.unlink(old, dir_fd=dirfd)
+
+def write_new(dirfd, name, content):
+    fd = make_temp(dirfd, name)
+    try:
+        with os.fdopen(fd, 'wb', closefd=False) as f:
+            f.write(content)
+            f.flush()
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def backup():
+    import tempfile
+    import shutil
+    import fcntl
+    require(os.geteuid() == 0, 'run as root')
+    os.umask(0o077)
+    with open('/run/lock/tmpserver-full-backup.lock', 'w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refusal('another full backup is running')
+        keyfd = open_key()
+        cloudfd = destfd = runfd = snapshotfd = None
+        stage = None
+        try:
+            activate_cloud()
+            cloudfd = os.open(CLOUD, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            verify_pinned(cloudfd)
+            snapshotfd, snapshot_name, snapshot_hash = open_snapshot(cloudfd)
+            verify_pinned(cloudfd)
+            try:
+                os.mkdir(DEST, 0o700, dir_fd=cloudfd)
+            except FileExistsError:
+                pass
+            destfd = open_dir_at(cloudfd, DEST)
+            verify_pinned(cloudfd, destfd)
+            run_name = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(6)
+            os.mkdir(run_name, 0o700, dir_fd=destfd)  # unique, never replace an existing directory
+            runfd = open_dir_at(destfd, run_name)
+            require(os.fstat(runfd).st_dev == os.fstat(cloudfd).st_dev, 'run directory is not on HDD')
+            def verify_run():
+                verify_pinned(cloudfd, destfd)
+                current = os.stat(run_name, dir_fd=destfd, follow_symlinks=False)
+                opened = os.fstat(runfd)
+                require(stat.S_ISDIR(current.st_mode) and
+                        (current.st_dev, current.st_ino) == (opened.st_dev, opened.st_ino),
+                        'backup run directory changed')
+            verify_run()
+            stage = tempfile.mkdtemp(prefix='tmpserver-full-backup.', dir='/run')
+            home = os.path.join(stage, 'gnupg')
+            os.mkdir(home, 0o700)
+            print('Building SQLite online snapshots and file list.', flush=True)
+            require(not os.path.lexists('/tmpserver-full-backup-metadata'),
+                    'system archive metadata path collides with an existing root path')
+            allowed, blocked = allowed_mounts()
+            items, staged, count = scan_and_snapshot(stage, allowed, blocked)
+            cloud_items, cloud_staged, cloud_count = scan_cloud(stage, cloudfd)
+            manifests = metadata(stage)
+            listing = create_list(stage, 'system-files', items + staged + manifests, strip_root=True)
+            cloud_listing = create_list(stage, 'cloud-files', cloud_items)
+            cloud_db_listing = create_list(stage, 'cloud-databases', cloud_staged, strip_root=True)
+            verify_run()
+            # Transform the staged DB names back to their real absolute-root-relative names.
+            prefix = re.escape(stage.lstrip('/') + '/db-system/').replace('\\/', '/')
+            meta_prefix = re.escape(stage.lstrip('/') + '/metadata/').replace('\\/', '/')
+            tar_options = ['tar', '--create', '--gzip', '--file=-', '--format=pax', '--acls', '--xattrs',
+                           '--xattrs-include=*', '--numeric-owner', '--sparse', '--no-recursion', '--null',
+                           '--verbatim-files-from']
+            encrypt_tar(tar_options + ['--transform=s|^' + prefix + '||',
+                                       '--transform=s|^' + meta_prefix + '|tmpserver-full-backup-metadata/|',
+                                       '-C', '/', '-T', listing],
+                        runfd, 'server.tar.gz.gpg.partial', keyfd, home)
+            verify_run()
+            print('Encrypting HDD Cloud data.', flush=True)
+            cloud_prefix = re.escape(stage.lstrip('/') + '/db-cloud/').replace('\\/', '/')
+            encrypt_tar(tar_options + ['--transform=s|^' + cloud_prefix + '||',
+                                       '-C', '/proc/self/fd/' + str(cloudfd), '-T', cloud_listing,
+                                       '-C', '/', '-T', cloud_db_listing],
+                        runfd, 'cloud.tar.gz.gpg.partial', keyfd, home, (cloudfd,))
+            verify_run()
+            print('Encrypting verified Minecraft snapshot.', flush=True)
+            os.lseek(snapshotfd, 0, os.SEEK_SET)
+            out = make_temp(runfd, 'minecraft.tar.gz.gpg.partial')
+            try:
+                run_gpg_encrypt(snapshotfd, out, keyfd, home)
+            finally:
+                os.close(out)
+            require(sha_fd(snapshotfd) == snapshot_hash, 'Minecraft snapshot changed during encryption')
+            verify_run()
+            print('Checking encrypted archives and checksums.', flush=True)
+            server_hash = verify_gpg_tar(runfd, 'server.tar.gz.gpg.partial', keyfd, home)
+            cloud_hash = verify_gpg_tar(runfd, 'cloud.tar.gz.gpg.partial', keyfd, home)
+            mc_hash = verify_gpg_tar(runfd, 'minecraft.tar.gz.gpg.partial', keyfd, home)
+            verify_run()
+            rename_noreplace(runfd, 'server.tar.gz.gpg.partial', 'server.tar.gz.gpg')
+            rename_noreplace(runfd, 'cloud.tar.gz.gpg.partial', 'cloud.tar.gz.gpg')
+            rename_noreplace(runfd, 'minecraft.tar.gz.gpg.partial', 'minecraft.tar.gz.gpg')
+            write_new(runfd, 'SHA256SUMS', (server_hash + '  server.tar.gz.gpg\n' + cloud_hash +
+                                            '  cloud.tar.gz.gpg\n' + mc_hash + '  minecraft.tar.gz.gpg\n').encode())
+            # COMPLETE is the final commit marker. Partial runs have no marker and are never deleted.
+            write_new(runfd, 'COMPLETE', ('UTC=' + run_name + '\nSQLITE_DATABASES=' + str(count + cloud_count) +
+                                         '\nMINECRAFT_SNAPSHOT=' + snapshot_name + '\n').encode())
+            os.fsync(runfd)
+            verify_run()
+            print('Completed verified encrypted backup: ' + CLOUD + '/' + DEST + '/' + run_name, flush=True)
+        finally:
+            if stage:
+                shutil.rmtree(stage)
+            for fd in (snapshotfd, runfd, destfd, cloudfd, keyfd):
+                if fd is not None:
+                    os.close(fd)
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--init-key', action='store_true', help='create the root-only key once, never overwrite it')
+    args = parser.parse_args()
+    require(os.geteuid() == 0, 'run as root')
+    os.umask(0o077)
+    if args.init_key:
+        init_key()
+    else:
+        backup()
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (Refusal, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        print('Full backup refused/failed: ' + str(exc), file=sys.stderr)
+        sys.exit(1)

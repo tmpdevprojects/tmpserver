@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily midnight Europe/London encrypted TMP Server backup
+
+[Timer]
+OnCalendar=*-*-* 00:00:00 Europe/London
+Persistent=true
+Unit=tmpserver-full-backup.service
+
+[Install]
+WantedBy=timers.target

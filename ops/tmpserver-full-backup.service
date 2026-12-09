@@ -1,0 +1,14 @@
+[Unit]
+Description=Encrypted verified-HDD TMP Server file and Cloud backup
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/bin/tmpserver-full-backup
+TimeoutStartSec=12h
+TimeoutStopSec=2min
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+NoNewPrivileges=true

@@ -1,8 +1,8 @@
 [Unit]
-Description=Daily 22:00 TMP Server Minecraft recovery snapshot
+Description=Daily 09:00 TMP Server Minecraft recovery snapshot
 
 [Timer]
-OnCalendar=*-*-* 22:00:00 Europe/London
+OnCalendar=*-*-* 09:00:00 Europe/London
 Persistent=true
 Unit=tmpserver-minecraft-snapshot.service
 

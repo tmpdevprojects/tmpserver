@@ -21,11 +21,33 @@ refuse() {
   return 1
 }
 
+resume_saving() {
+  local response
+  response="$(docker exec tmpserver-minecraft rcon-cli save-on 2>&1)" || return 1
+  if [[ "$response" == *'Automatic saving is now enabled'* ]]; then
+    SAVES_PAUSED=0
+    return 0
+  fi
+  if [[ "$response" == *'Saving is already turned on'* ]]; then
+    SAVES_PAUSED=0
+    return 2
+  fi
+  return 1
+}
+
 cleanup() {
   local exit_status=$?
   # Prevent cleanup re-entry and allow its save-on attempt to finish during shutdown.
   trap - EXIT
   trap '' HUP INT TERM
+  if (( SAVES_PAUSED )); then
+    if resume_saving; then
+      :
+    elif (( SAVES_PAUSED )); then
+      printf 'WARNING: Could not confirm Minecraft world saving was re-enabled; check the server and run `docker exec tmpserver-minecraft rcon-cli save-on` if needed.\n' >&2
+      exit_status=1
+    fi
+  fi
   if [[ -n "$tmp_archive" || -n "$tmp_checksum" ]]; then
     if verify_snapshot_destination >/dev/null 2>&1; then
       [[ -z "$tmp_archive" ]] || rm -f -- "$tmp_archive" || exit_status=1
@@ -35,15 +57,23 @@ cleanup() {
       exit_status=1
     fi
   fi
-  if (( SAVES_PAUSED )); then
-    if docker exec tmpserver-minecraft rcon-cli save-on >/dev/null 2>&1; then
-      SAVES_PAUSED=0
-    else
-      printf 'WARNING: Could not re-enable Minecraft world saving; run `docker exec tmpserver-minecraft rcon-cli save-on` after checking the server.\n' >&2
-      exit_status=1
-    fi
-  fi
   exit "$exit_status"
+}
+
+minecraft_state() {
+  local names state id status started
+  names="$(docker container ls -a --format '{{.Names}}' 2>/dev/null)" || { refuse 'Docker is unavailable; Minecraft state cannot be confirmed.'; return 1; }
+  if ! grep -Fxq 'tmpserver-minecraft' <<<"$names"; then
+    printf 'absent\n'
+    return 0
+  fi
+  state="$(docker inspect --format '{{.Id}} {{.State.Status}} {{.State.StartedAt}}' tmpserver-minecraft 2>/dev/null)" || { refuse 'Minecraft container inspection failed.'; return 1; }
+  read -r id status started <<<"$state"
+  if [[ -z "$id" || -z "$started" || ( "$status" != running && "$status" != exited && "$status" != created ) ]]; then
+    refuse 'Minecraft container is in an unconfirmed or transitional state.'
+    return 1
+  fi
+  printf '%s\n' "$state"
 }
 
 verify_cloud_mount() {
@@ -150,6 +180,9 @@ activate_and_verify_hdd() {
 
 exec 9>/run/lock/tmpserver-minecraft-snapshot.lock
 flock -n 9 || { refuse "another Minecraft snapshot is already running."; exit 1; }
+# The weekly updater holds this lock for its entire backup and restart sequence.
+exec 8>/run/lock/tmpserver-minecraft-update.lock
+flock -n 8 || { refuse "the Minecraft updater is running; retry the snapshot later."; exit 1; }
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
@@ -169,11 +202,22 @@ fi
 mkdir -p -- "$SNAPSHOT_DIR" || { refuse "cannot create the snapshot directory on the verified HDD."; exit 1; }
 verify_snapshot_destination || exit 1
 
-running="$(docker inspect --format '{{.State.Running}}' tmpserver-minecraft 2>/dev/null || true)"
-if [[ "$running" == true ]]; then
-  docker exec tmpserver-minecraft rcon-cli save-all flush || { refuse "Minecraft save-all flush failed; no snapshot was written."; exit 1; }
+initial_state="$(minecraft_state)" || exit 1
+read -r container_id container_status _ <<<"$initial_state"
+if [[ "$container_status" == running ]]; then
+  # Mark before the request: a lost RCON reply may follow a successful save-off.
   SAVES_PAUSED=1
-  docker exec tmpserver-minecraft rcon-cli save-off || { refuse "Minecraft saving could not be paused safely; no snapshot was written."; exit 1; }
+  save_off_status=0
+  response="$(docker exec tmpserver-minecraft rcon-cli save-off 2>&1)" || save_off_status=$?
+  if [[ "$response" == *'Saving is already turned off'* ]]; then
+    SAVES_PAUSED=0
+    refuse "Minecraft saving was already disabled by another operation; no snapshot was written."
+    exit 1
+  fi
+  (( save_off_status == 0 )) || { refuse "Minecraft save-off failed or its reply was lost; no snapshot was written."; exit 1; }
+  [[ "$response" == *'Automatic saving is now disabled'* ]] || { refuse "Minecraft save-off was not confirmed; no snapshot was written."; exit 1; }
+  response="$(docker exec tmpserver-minecraft rcon-cli save-all flush 2>&1)" || { refuse "Minecraft save-all flush failed; no snapshot was written."; exit 1; }
+  [[ "$response" == *'Saved the game'* ]] || { refuse "Minecraft save-all flush was not confirmed; no snapshot was written."; exit 1; }
 fi
 
 stamp="$(TZ=Europe/London date +%Y%m%dT%H%M%S%z)"
@@ -190,33 +234,38 @@ tmp_checksum="$(mktemp "$SNAPSHOT_DIR/.minecraft-checksum.XXXXXX")"
 
 tar -C "$ROOT" -czf "$tmp_archive" data compose.yml || { refuse "tar could not archive Minecraft data and Compose configuration."; exit 1; }
 verify_snapshot_destination || exit 1
+final_state="$(minecraft_state)" || exit 1
+[[ "$final_state" == "$initial_state" ]] || { refuse "Minecraft container changed during the snapshot; no snapshot was published."; exit 1; }
+if (( SAVES_PAUSED )); then
+  if resume_saving; then
+    :
+  elif (( SAVES_PAUSED )); then
+    refuse "Minecraft saving could not be confirmed as re-enabled; no snapshot was published."
+    exit 1
+  else
+    refuse "Minecraft saving was already re-enabled during the snapshot; no snapshot was published."
+    exit 1
+  fi
+fi
+gzip -t -- "$tmp_archive" || { refuse "the temporary snapshot failed gzip verification."; exit 1; }
 chmod 0600 "$tmp_archive" || { refuse "could not set restrictive permissions on the temporary snapshot."; exit 1; }
 hash="$(sha256sum "$tmp_archive" | awk '{print $1}')"
 printf '%s  %s\n' "$hash" "$archive_name" >"$tmp_checksum"
 chmod 0600 "$tmp_checksum" || { refuse "could not set restrictive permissions on the temporary checksum."; exit 1; }
 
-# mv -n prevents replacement; checking that the source disappeared detects a collision.
+# Hard-link creation is atomic and fails rather than replacing an existing name.
 verify_snapshot_destination || exit 1
-mv -n -- "$tmp_archive" "$archive"
-if [[ -e "$tmp_archive" ]]; then
-  refuse "the timestamped snapshot destination already exists; it was not overwritten."
-  exit 1
-fi
+ln -T -- "$tmp_archive" "$archive" || { refuse "could not publish the snapshot without replacing an existing file; nothing was overwritten."; exit 1; }
+rm -- "$tmp_archive"
 tmp_archive=""
-mv -n -- "$tmp_checksum" "$checksum"
-if [[ -e "$tmp_checksum" ]]; then
-  refuse "the checksum destination already exists; the archive was preserved and not overwritten."
-  exit 1
-fi
+ln -T -- "$tmp_checksum" "$checksum" || { refuse "could not publish the checksum without replacement; the archive was preserved."; exit 1; }
+rm -- "$tmp_checksum"
 tmp_checksum=""
 sync -f "$archive"
 sync -f "$checksum"
 verify_snapshot_destination || exit 1
-
-if (( SAVES_PAUSED )); then
-  docker exec tmpserver-minecraft rcon-cli save-on || { refuse "snapshot was written, but Minecraft world saving could not be re-enabled."; exit 1; }
-  SAVES_PAUSED=0
-fi
+( cd "$SNAPSHOT_DIR" && sha256sum -c -- "$(basename "$checksum")" ) || { refuse "published snapshot checksum verification failed; files were left in place for inspection."; exit 1; }
+verify_snapshot_destination || exit 1
 
 printf 'Verified-HDD Minecraft snapshot written: %s\n' "$archive"
 printf 'SHA-256 checksum written: %s\n' "$checksum"

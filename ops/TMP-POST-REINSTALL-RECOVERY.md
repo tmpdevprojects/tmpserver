@@ -175,7 +175,7 @@ sudo ss -lntup | grep -E ':(25565|19132)\b' || true
 
 If the image is not local, or Compose validation stops, do not run `up` without `--pull never` and do not extract either archive. Send the safe image/restart/volume/port output and the error so the image version can be matched to the existing world. The existing Geyser and Floodgate files should remain in the current `data/plugins` directory; no plugin reinstallation is needed unless the server log shows a specific missing-plugin error.
 
-## 4. Enable the 22:00 external-HDD snapshot
+## 4. Enable the 09:00 external-HDD snapshot
 
 After the HDD bind passes verification, install the updated rolling backup and daily snapshot units. These snapshot commands preserve existing snapshots and fail closed if the drive or bind is absent:
 
@@ -193,7 +193,7 @@ sudo systemctl enable --now tmpserver-minecraft-snapshot.timer
 sudo systemctl list-timers tmpserver-minecraft-snapshot.timer --no-pager
 ```
 
-The timer runs daily at 22:00 `Europe/London`. After the world is running, test one snapshot and confirm the archive and checksum paths in the journal:
+The timer runs daily at 09:00 `Europe/London`. After the world is running, test one snapshot and confirm the archive and checksum paths in the journal:
 
 ```bash
 sudo systemctl start tmpserver-minecraft-snapshot.service

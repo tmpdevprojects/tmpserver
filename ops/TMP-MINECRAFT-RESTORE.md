@@ -16,10 +16,17 @@ sudo install -m 0644 ops/tmpserver-minecraft-snapshot.timer /etc/systemd/system/
 sudo systemd-analyze verify /etc/systemd/system/tmpserver-minecraft-snapshot.service /etc/systemd/system/tmpserver-minecraft-snapshot.timer
 sudo systemctl daemon-reload
 sudo systemctl enable --now tmpserver-minecraft-snapshot.timer
+sudo systemctl restart tmpserver-minecraft-snapshot.timer
 sudo systemctl list-timers tmpserver-minecraft-snapshot.timer --no-pager
 ```
 
-The timer is scheduled daily at 22:00 in `Europe/London`, with `Persistent=true`. At its scheduled run, the service retries HDD activation and exact-mount verification for up to five minutes. If the expected HDD or Cloud bind is not ready, it fails closed without writing a fallback to the root disk. The script handles HUP, INT, and TERM by running cleanup and attempting to re-enable world saving; no handler can run after SIGKILL or sudden power loss. Installation/enabling alone does not prove a successful snapshot; check the service journal after its first scheduled run.
+The timer is scheduled daily at 09:00 in `Europe/London`, including daylight-saving changes. With `Persistent=true`, systemd can run one missed event when the timer becomes active again; it does not retry a failed service automatically. The service retries HDD activation and exact-mount verification for up to five minutes. If the expected HDD or Cloud bind is not ready, it fails closed without writing a fallback to the root disk.
+
+To test after installing, run `sudo systemctl start tmpserver-minecraft-snapshot.service` and inspect `sudo journalctl -u tmpserver-minecraft-snapshot.service -n 40 --no-pager -o cat`. Success prints `Verified-HDD Minecraft snapshot written` and the checksum path after a gzip test and SHA-256 recheck. Installation and timer activation alone do not prove a backup exists. The HDD filesystem must support hard links for no-replace publication; failure leaves existing files untouched. If checksum publication or verification fails, files already published are left for inspection and the run is reported as failed.
+
+Docker must be reachable to confirm the container is absent, stopped, or running. For a running server the script requires RCON to confirm `save-off`, then `save-all flush`, and finally `save-on`. It refuses an already-disabled save state rather than taking over another operation. The script handles HUP, INT, and TERM by attempting to resume saving, but SIGKILL or power loss can prevent cleanup. If the journal warns that saving could not be confirmed, check the server and run `docker exec tmpserver-minecraft rcon-cli save-on` if needed.
+
+Snapshots exclude other snapshots and the weekly updater through shared locks. A weekly update that encounters an active snapshot is skipped until its next scheduled window. Dashboard actions, manual restarts, other backup tools, and RCON commands do not share those locks; avoid them during the snapshot. A changed container state aborts publication, but outside actions can still race with checks. `save-off` does not freeze player, statistics, advancement, or plugin files, so a live archive is not a fully consistent filesystem snapshot. Stop Minecraft cleanly for the strongest recovery point.
 
 Snapshots are timestamped as `minecraft-YYYYMMDDTHHMMSS+ZZZZ.tar.gz` in `/opt/tmpserver/cloud/minecraft-snapshots/`, with an adjacent `.sha256` checksum. Existing names are never replaced, and snapshots are never automatically removed.
 
