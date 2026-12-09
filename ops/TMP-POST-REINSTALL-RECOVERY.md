@@ -91,11 +91,15 @@ if sudo findmnt -rn -M '/media/charlie/New Volume' >/dev/null 2>&1; then
   sudo umount -- '/media/charlie/New Volume' || { echo 'Unmount failed; stop'; exit 1; }
 fi
 sudo systemctl daemon-reload
-sudo systemctl start mnt-tmpserver-hdd.automount
-sudo systemctl start mnt-tmpserver-hdd.mount
+HDD_AUTO="$(systemd-escape --path --suffix=automount /mnt/tmpserver-hdd)"
+HDD_UNIT="$(systemd-escape --path --suffix=mount /mnt/tmpserver-hdd)"
+CLOUD_UNIT="$(systemd-escape --path --suffix=mount /opt/tmpserver/cloud)"
+printf 'Units: %s %s %s\n' "$HDD_AUTO" "$HDD_UNIT" "$CLOUD_UNIT"
+sudo systemctl start "$HDD_AUTO"
+sudo systemctl start "$HDD_UNIT"
 sudo test -d /mnt/tmpserver-hdd/tmpserver-cloud
 sudo findmnt --verify --verbose
-sudo systemctl start opt-tmpserver-cloud.mount
+sudo systemctl start "$CLOUD_UNIT"
 sudo findmnt -rn -M /mnt/tmpserver-hdd -o TARGET,SOURCE,FSTYPE,MAJ:MIN
 sudo findmnt -rn -M /opt/tmpserver/cloud -o TARGET,SOURCE,FSTYPE,MAJ:MIN
 sudo stat -Lc '%d:%i %n' /mnt/tmpserver-hdd/tmpserver-cloud /opt/tmpserver/cloud
