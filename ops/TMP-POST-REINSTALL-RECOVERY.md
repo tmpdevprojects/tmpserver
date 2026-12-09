@@ -109,16 +109,42 @@ The two `stat` identity values must match. The first mount must be backed by the
 
 ## 3. Restore Docker Compose and start the existing Minecraft world
 
-The Linux host reported that `docker-compose-plugin` is unavailable from its current apt sources. Do not repeat that install attempt or remove/replace the current Docker Engine packages. First collect package and architecture details without changing the daemon. Docker's Compose plugin is available through Docker's repository or as a manual CLI plugin; manual installation does not auto-update. See the [official Compose plugin instructions](https://docs.docker.com/compose/install/linux/) and [Debian Docker package conflict notes](https://docs.docker.com/engine/install/debian/).
+The host reports Docker CLI 20.10.24 on `amd64`, while its apt sources have no `docker-compose-plugin` package. Docker 20.10 documentation supports Compose CLI plugins with Docker CLI 18.09 and newer. Install the official Compose v2.39.4 binary as a CLI plugin, checking its published SHA-256 before installation. This leaves Debian's `docker.io`, `dockerd`, and containerd packages unchanged. The manually installed plugin will not auto-update. See the [official Compose plugin instructions](https://docs.docker.com/compose/install/linux/), [Docker 20.10 release notes](https://docs.docker.com/engine/release-notes/20.10/), and [Debian Docker package conflict notes](https://docs.docker.com/engine/install/debian/).
 
 ```bash
 docker --version
 dpkg --print-architecture
-dpkg-query -W -f='${binary:Package} ${Version}\n' docker.io docker-ce docker-ce-cli docker-compose-plugin docker-compose 2>/dev/null || true
-apt-cache policy docker-compose-plugin docker-compose
+sudo docker compose version 2>/dev/null || true
 ```
 
-Use those results to choose a Compose plugin build compatible with the installed Docker CLI and host architecture. If using the official manual installation, install only the Compose CLI plugin under `/usr/local/lib/docker/cli-plugins/docker-compose`; do not replace `docker`, `dockerd`, or containerd. Verify with `docker compose version` before continuing. Then confirm that the current world and Compose file still exist, and that Compose points to the existing `/data` directory, uses a restart policy, and publishes Bedrock on both TCP and UDP. This parser prints only safe service fields; it never prints environment values:
+Only continue if the architecture is `amd64` and `docker compose version` is unavailable. This installer stops if a Compose plugin already exists at a standard root or system plugin path; it never overwrites one:
+
+```bash
+set -eu
+VERSION=v2.39.4
+PLUGIN=/usr/local/lib/docker/cli-plugins/docker-compose
+for dir in /root/.docker/cli-plugins /usr/local/lib/docker/cli-plugins \
+           /usr/local/libexec/docker/cli-plugins /usr/lib/docker/cli-plugins \
+           /usr/libexec/docker/cli-plugins; do
+  if sudo test -e "$dir/docker-compose"; then
+    printf 'Existing Compose plugin at %s; stop and inspect it first.\n' "$dir/docker-compose" >&2
+    exit 1
+  fi
+done
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+curl -fL --retry 3 \
+  "https://github.com/docker/compose/releases/download/${VERSION}/docker-compose-linux-x86_64" \
+  -o "$tmp"
+printf '%s  %s\n' \
+  7af95166a730b87e172d4fc9aefea8725d3c6c7327d59149267b452114ddb7d4 "$tmp" |
+  sha256sum --check --status - || { echo 'Compose checksum mismatch; stop.' >&2; exit 1; }
+sudo install -d -o root -g root -m 0755 "$(dirname "$PLUGIN")"
+sudo install -o root -g root -m 0755 "$tmp" "$PLUGIN"
+sudo docker compose version
+```
+
+If `docker compose version` fails, stop before starting Minecraft. Once it reports a version, confirm that the current world and Compose file still exist, and that Compose points to the existing `/data` directory, uses a restart policy, and publishes Bedrock on both TCP and UDP. This parser prints only safe service fields; it never prints environment values:
 
 ```bash
 sudo test -f /opt/tmpserver/minecraft/data/world/level.dat
