@@ -19,8 +19,10 @@ Checked items record evidence from repository code, Cloudflare settings, documen
 - [x] On the Cloud site, lazily render eligible image, PDF, and plain-text previews inline in the page without requiring a click on every file; retain explicit full previews if useful, respect existing limits, and never execute uploaded HTML or SVG.
 - [x] Add `https://cloud.tmpserver.com` to the host-agent CORS origin allowlist in repository source while preserving owner auth and the verified-HDD fail-closed checks.
 - [x] User applied the repository update on the Linux host on 2026-11-28, compiled `host-agent.py`, restarted `tmpserver-host-agent`, and supplied output confirming the service was `active` and `/api/health` returned `Access-Control-Allow-Origin: https://cloud.tmpserver.com`; no host changes were run from this Sandbox.
-- [ ] Fail closed for Cloud actions unless the user-confirmed UUID `4C52C2D352C2C146` is mounted at `/mnt/tmpserver-hdd` and `/opt/tmpserver/cloud` is the exact bind of `/mnt/tmpserver-hdd/tmpserver-cloud`; retry mount activation after reconnect and never use a root-disk fallback. End-to-end authenticated dashboard verification is still required.
-- [x] Keep the tracked `ops/tmpserver-minecraft-backup` fail-closed on verified HDD identity and exact Cloud bind. The user installed it and supplied output showing a successful verified-HDD rolling backup; this confirms neither a daily timer nor a restore.
+- [x] Keep Cloud API actions fail-closed unless the user-confirmed UUID `4C52C2D352C2C146` is mounted at `/mnt/tmpserver-hdd` and `/opt/tmpserver/cloud` is the exact bind of `/mnt/tmpserver-hdd/tmpserver-cloud`; retry mount activation and never use a root-disk fallback.
+- [ ] Configure the Linux host's UUID-based HDD automount and exact Cloud bind, then verify reconnect behavior and authenticated Cloud operations.
+- [x] Keep the tracked `ops/tmpserver-minecraft-backup` fail-closed on verified HDD identity and exact Cloud bind; update source identity to the confirmed UUID.
+- [ ] Install the updated rolling backup script on the Linux host after the HDD mount is verified. The earlier successful backup used the previous disk identity.
 - [x] Preserve existing root-disk and HDD rolling backup contents with unique copies and matching SHA-256 values as shown in the user's 2026-11-25 output. Do not overwrite, merge, or migrate Cloud trees without a reviewed plan.
 
 ## Daily Minecraft snapshots and recovery
@@ -29,6 +31,13 @@ Checked items record evidence from repository code, Cloudflare settings, documen
 - [x] Provide safe restore guidance that verifies the checksum and preserves current data before replacement. State that these are Minecraft service snapshots, not a bootable Linux image or full-system backup.
 - [ ] Install/enable the new systemd units on the Linux host and confirm a successful timer run; this Sandbox has not installed or run them.
 - [ ] Complete and verify an actual restore before claiming Minecraft recovery from a snapshot has been proven.
+
+## Post-reinstall recovery
+- [x] Update source and recovery docs to the owner-confirmed HDD UUID `4C52C2D352C2C146`; pushed as `aa6609e` after syntax checks and 22 passing tests.
+- [x] Add `ops/TMP-POST-REINSTALL-RECOVERY.md` with non-destructive HDD, existing-world Minecraft, timer, and Gmail recovery steps.
+- [ ] Apply the runbook on the Linux host. Latest report: Docker, cloudflared, and host agent are active; public API health is HTTP 200 and owner auth is initialized. The HDD is mounted at `/media/charlie/New Volume`, while `/opt/tmpserver/cloud` remains on the system disk.
+- [ ] Restore Docker Compose support and start the existing `/opt/tmpserver/minecraft/data/world` without extracting either archive or pulling a newer `latest` image over the world.
+- [ ] Verify automatic restart after reboot and configure firmware power-on after AC loss if automatic recovery from a power cut is required.
 
 ## Mail and email digest
 - [x] Keep `mail.tmpserver.com` as a standalone full-page TMP Mail experience, with shared host-issued password session and role-aware read/action permissions; reuse the current Gmail client and server-side Gmail token integration; retain the existing compact client on `tmpserver.com`; require matching Google OAuth origin and host-agent CORS allowlists; do not broaden Gmail scopes or expose message content.
@@ -41,7 +50,7 @@ Checked items record evidence from repository code, Cloudflare settings, documen
 - [x] Provide the user Linux commands to fast-forward `origin/main`, compile `host-agent.py`, restart only `tmpserver-host-agent`, and verify `/api/health`; do not execute host changes here or read the private host environment file. The instructions are saved in `ops/TMP-MAIL-DEPLOY.md` and do not touch Minecraft, the external HDD, or the private digest sender.
 - [x] Add a TMP-branded Gmail-inspired Mail page for the signed-in owner using Google Identity Services popup authorization-code flow. Match the connected Google account to the dashboard owner; the existing client/host use `gmail.readonly`, `gmail.send`, and `gmail.modify`; support Inbox, Sent, Starred, Gmail search, message reading, and plain-text compose/send.
 - [x] Keep the Google client secret and refresh token private on the host; return short-lived access tokens only to the owner through OAuth; serve collaborator mailbox reads and approved send/star actions through the scoped server-side proxy; keep tokens in browser memory and never persist or log email content.
-- [ ] Complete Google Cloud OAuth/Gmail API setup, set the public client ID in GitHub Actions, install private host environment settings, and authorize the matching Gmail account. No credentials were requested or entered here; the mailbox is not connected yet.
+- [ ] Restore Gmail host integration after the OS reinstall: `/etc/tmpserver/gmail.env` and `/var/lib/tmpserver-gmail/oauth.json` were reported missing. Enter credentials privately, install the drop-in, and reconnect the matching owner mailbox in TMP Mail; do not print secrets or tokens.
 - [ ] Restyle the existing private hourly HTML digest for desktop/mobile scanning and add real host/Minecraft/HDD/backup detail while preserving its existing sender and cadence. Keep plain-text fallback and escape untrusted values; never read or print `/etc/tmpserver/host-agent.env` and never commit the private digest script.
 - [ ] The host-side `tmpserver-hourly-digest.py` is not available in this repository. The separate responsive template at `ops/tmpserver-hourly-digest-template.html` is authorized and prepared, but is not wired to the live sender. Integrate only after receiving a sanitized script copy; preserve the existing sender, schedule, and private settings.
 
