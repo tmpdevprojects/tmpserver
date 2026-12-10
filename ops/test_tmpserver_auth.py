@@ -154,15 +154,15 @@ class SharedAuthTests(unittest.TestCase):
             "/api/gmail/proxy/messages/msg_abc123", "/api/logs",
             "/api/auth/users", "/api/auth/invitations",
         )
-        for path in non_minecraft_reads + ("/api/minecraft/plugins", "/api/minecraft/players"):
+        for path in non_minecraft_reads + ("/api/minecraft/plugins", "/api/minecraft/players", "/api/minecraft/update-status"):
             self.assertFalse(allows("viewer", "GET", path), path)
-        for path in viewer_reads + ("/api/minecraft/plugins", "/api/minecraft/players"):
+        for path in viewer_reads + ("/api/minecraft/plugins", "/api/minecraft/players", "/api/minecraft/update-status"):
             self.assertTrue(allows("admin", "GET", path), path)
         for path in non_minecraft_reads:
             self.assertFalse(allows("admin", "GET", path), path)
         viewer_writes = (
             "/api/minecraft/settings", "/api/minecraft/plugins/delete", "/api/minecraft/whitelist",
-            "/api/cloud/delete", "/api/cloud/upload-chunk", "/api/websites",
+            "/api/minecraft/lifecycle", "/api/cloud/delete", "/api/cloud/upload-chunk", "/api/websites",
             "/api/gmail/proxy/messages/send",
         )
         for path in viewer_writes:

@@ -1,16 +1,31 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+MANUAL=0
+if [[ "${1:-}" == "--manual" ]]; then
+  MANUAL=1
+elif [[ $# -gt 0 ]]; then
+  echo "Usage: tmpserver-minecraft-update [--manual]" >&2
+  exit 2
+fi
+
 ROOT=/opt/tmpserver/minecraft
 DATA="$ROOT/data"
 LOCK=/run/lock/tmpserver-minecraft-update.lock
 mkdir -p "$(dirname "$LOCK")"
 exec 9>"$LOCK"
-flock -n 9 || exit 0
+if ! flock -n 9; then
+  echo "Another Minecraft update or snapshot is in progress; this update was not started." >&2
+  [[ "$MANUAL" == 1 ]] && exit 75 || exit 0
+fi
 cd "$ROOT"
 
 players="$(docker exec tmpserver-minecraft rcon-cli list 2>/dev/null || true)"
 if printf '%s' "$players" | grep -Eq 'There are [1-9][0-9]* of a max'; then
+  if [[ "$MANUAL" == 1 ]]; then
+    echo "Players are online; no update was applied. Retry after the server is empty." >&2
+    exit 75
+  fi
   echo "Players are online; postponing automatic update until the next maintenance window."
   exit 0
 fi

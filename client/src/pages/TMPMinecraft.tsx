@@ -9,6 +9,7 @@ type Overview = { container?: string; health?: string; onlinePlayers?: string[];
 type MinecraftSettings = { viewDistance: number; simulationDistance: number; maxPlayers: number; whitelistEnabled: boolean; type: string; version: string; memory: string; motd: string; whitelistedPlayers: string[]; ops: string[]; playerNamesRedacted?: boolean };
 type PlayerData = { online: string[]; whitelisted: string[]; operators: string[]; available: boolean };
 type Plugin = { name: string; size: number; modified: number };
+type UpdateStatus = { configured: boolean; running: boolean; result?: string; exitCode?: string; startMonotonic?: string };
 
 const tabs: { id: Tab; label: string; icon: typeof Activity }[] = [
   { id: "overview", label: "Overview", icon: Activity }, { id: "players", label: "Players", icon: Users },
@@ -44,6 +45,7 @@ export default function TMPMinecraft() {
   const [reason, setReason] = useState("");
   const [pluginBusy, setPluginBusy] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [updating, setUpdating] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
@@ -98,7 +100,7 @@ export default function TMPMinecraft() {
 
   async function post(path: string, body: Record<string, unknown>) {
     const response = await request(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    const payload = await response.json().catch(() => ({})) as { error?: string; output?: string };
+    const payload = await response.json().catch(() => ({})) as { error?: string; output?: string; previousStartMonotonic?: string };
     if (!response.ok) throw new Error(payload.error || `Request failed (HTTP ${response.status}).`);
     return payload;
   }
@@ -110,6 +112,42 @@ export default function TMPMinecraft() {
     try { const result = await post(path, body); setMessage(result.output || `${label} completed.`); await loadOverview(); }
     catch (failure) { setError(failure instanceof Error ? failure.message : `${label} failed.`); }
     finally { setBusy(false); }
+  }
+
+  async function updateMinecraft() {
+    if (readOnly || busy || !window.confirm("Update Minecraft now? The server will be backed up to the verified external HDD first. Players online will cause the update to stop safely; Paper, Geyser, and Floodgate updates are included.")) return;
+    setBusy(true); setUpdating(true); setError(""); setMessage("");
+    try {
+      const queued = await post("/api/minecraft/lifecycle", { action: "update" });
+      const previousStart = queued.previousStartMonotonic || "0";
+      setMessage(queued.output || "Minecraft update queued. Waiting for the safe updater…");
+      const deadline = Date.now() + 15 * 60 * 1000;
+      while (Date.now() < deadline) {
+        await new Promise(resolve => window.setTimeout(resolve, 3500));
+        const status = await getJson<UpdateStatus>("/api/minecraft/update-status");
+        if (!status.configured) throw new Error("The host has no manual-update service installed yet.");
+        if (status.running) {
+          setMessage("Minecraft update is running: creating the HDD backup, applying updates, then checking server health. This can take several minutes.");
+          continue;
+        }
+        if (status.startMonotonic && status.startMonotonic !== previousStart) {
+          if (status.result === "success" && status.exitCode === "0") {
+            setMessage("Minecraft update finished successfully. Refreshing live server status…");
+            await loadOverview();
+            setMessage("Minecraft update completed and the server is healthy.");
+            return;
+          }
+          if (status.result && status.result !== "success") {
+            throw new Error(status.exitCode === "75" ? "Update was safely deferred because players are online or another update/backup is in progress. Retry when the server is empty." : `Minecraft update did not complete successfully (systemd result: ${status.result}, exit ${status.exitCode || "unknown"}). Check the host journal: sudo journalctl -u tmpserver-minecraft-update-manual.service -n 80 --no-pager`);
+          }
+        }
+      }
+      throw new Error("The update is still running or its status could not be confirmed. Refresh the page and check the host journal before retrying.");
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Minecraft update failed.");
+    } finally {
+      setBusy(false); setUpdating(false);
+    }
   }
 
   async function saveSettings(event: FormEvent) {
@@ -180,7 +218,7 @@ export default function TMPMinecraft() {
         {readOnly && <div className="tmp-mc-viewer-banner"><LockKeyhole size={16} /><span><strong>Viewer access</strong> — you can inspect status, non-identifying settings, and bounded logs with player names redacted; player inventories and plugin listings are Admin-only.</span></div>}
         {error && <div className="tmp-mc-alert error" role="alert"><X size={16} /><span>{error}</span><button onClick={() => setError("")}>Dismiss</button></div>}{message && <div className="tmp-mc-alert success" role="status"><Check size={16} /><span>{message}</span><button onClick={() => setMessage("")}>Dismiss</button></div>}
         {tab === "overview" && <>
-          <section className="tmp-mc-hero"><div><span className="tmp-mc-eyebrow">LIVE SERVER STATUS</span><h2>play.tmpserver.com</h2><p>Java and Bedrock clients connect through this public address.</p></div><MinecraftState value={overview?.health} /><div className="tmp-mc-hero-actions">{(["start","restart","update","stop"] as const).map(action => <button key={action} className={`tmp-mc-button ${action === "stop" ? "danger" : action === "start" ? "primary" : "secondary"}`} disabled={readOnly || busy} onClick={() => void runAction(`Minecraft ${action}`, "/api/minecraft/lifecycle", { action }, `${action.toUpperCase()} the live Minecraft server? The host may create a safety backup first.`)}>{action === "start" ? <Play size={14} /> : action === "stop" ? <Ban size={14} /> : action === "update" ? <CloudDownload size={14} /> : <RefreshCw size={14} />}{action}</button>)}</div></section>
+          <section className="tmp-mc-hero"><div><span className="tmp-mc-eyebrow">LIVE SERVER STATUS</span><h2>play.tmpserver.com</h2><p>Java and Bedrock clients connect through this public address.</p></div><MinecraftState value={overview?.health} /><div className="tmp-mc-hero-actions">{(["start","restart","update","stop"] as const).map(action => <button key={action} className={`tmp-mc-button ${action === "stop" ? "danger" : action === "start" ? "primary" : "secondary"}`} disabled={readOnly || busy} onClick={() => action === "update" ? void updateMinecraft() : void runAction(`Minecraft ${action}`, "/api/minecraft/lifecycle", { action }, `${action.toUpperCase()} the live Minecraft server? The host will create a verified external-HDD backup first when required.`)}>{action === "start" ? <Play size={14} /> : action === "stop" ? <Ban size={14} /> : action === "update" ? (updating ? <LoaderCircle size={14} className="mc-spin" /> : <CloudDownload size={14} />) : <RefreshCw size={14} />}{action === "update" && updating ? "updating…" : action}</button>)}</div></section>
           <section className="tmp-mc-stat-grid"><article><span>PLAYERS ONLINE</span><strong>{overview?.onlineCount ?? "—"}<small> / {overview?.maxPlayers ?? settings.maxPlayers}</small></strong><p>{overview?.playersAvailable ? "Live RCON status" : "Player query unavailable"}</p><Users size={18} /></article><article><span>PLUGINS</span><strong>{readOnly ? "Admin-only" : plugins.length}</strong><p>{readOnly ? "Plugin inventory hidden" : "Installed JAR files"}</p><ListPlus size={18} /></article><article><span>JAVA EDITION</span><strong>{overview?.javaPort ?? 25565}</strong><p>{overview?.javaHost || "play.tmpserver.com"} · TCP</p><TerminalSquare size={18} /></article><article><span>BEDROCK EDITION</span><strong>{overview?.bedrockPort ?? 19132}</strong><p>{overview?.bedrockHost || "play.tmpserver.com"} · TCP + UDP</p><Users size={18} /></article></section>
           <section className="tmp-mc-two-col"><article className="tmp-mc-panel"><header><div><span className="tmp-mc-eyebrow">SERVER CONFIGURATION</span><h2>Runtime profile</h2></div><button className="tmp-mc-text-button" onClick={() => setTab("settings")}>Edit settings <ChevronRight size={14} /></button></header><div className="tmp-mc-runtime-list"><div><span>Server software</span><b>{settings.type} {settings.version}</b></div><div><span>Memory allocation</span><b>{settings.memory}</b></div><div><span>View / simulation distance</span><b>{settings.viewDistance} / {settings.simulationDistance} chunks</b></div><div><span>Whitelist</span><b>{settings.whitelistEnabled ? "Enabled" : "Disabled"}</b></div><div><span>Players</span><b>{settings.playerNamesRedacted ? "Names hidden for Viewer" : `${settings.whitelistedPlayers.length} whitelisted · ${settings.ops.length} operators`}</b></div></div></article><article className="tmp-mc-panel"><header><div><span className="tmp-mc-eyebrow">CONNECTED PLAYERS</span><h2>Online now</h2></div>{!readOnly && <button className="tmp-mc-text-button" onClick={() => setTab("players")}>Manage players <ChevronRight size={14} /></button>}</header><div className="tmp-mc-online-list">{readOnly ? <p>{overview?.onlineCount ?? 0} player(s) online · names hidden for Viewer.</p> : players.online.length ? players.online.map(player => <div key={player}><span className="tmp-mc-player-avatar">{player.slice(0,1).toUpperCase()}</span><b>{player}</b>{players.operators.includes(player) && <span className="tmp-mc-role-tag">OP</span>}</div>) : <p>{players.available ? "No players are online right now." : "Live player data is unavailable while Minecraft is stopped."}</p>}</div></article></section>
         </>}

@@ -49,6 +49,7 @@ USERNAME_RE = re.compile(r"^[A-Za-z0-9_\.]{3,16}$")
 CONSOLE_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,240}$")
 COMPOSE_FILE = "/opt/tmpserver/minecraft/compose.yml"
 BACKUP_SCRIPT = "/usr/local/bin/tmpserver-minecraft-backup"
+MINECRAFT_UPDATE_SERVICE = "tmpserver-minecraft-update-manual.service"
 CLOUD_ROOT = "/opt/tmpserver/cloud"
 WEBSITES_ROOT = "/opt/tmpserver/websites"
 WEBSITES_INDEX = os.path.join(WEBSITES_ROOT, "sites.json")
@@ -98,6 +99,31 @@ def json_bytes(value):
 def run(command, timeout=15):
     result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
     return result.returncode, result.stdout.strip(), result.stderr.strip()
+
+
+def minecraft_update_status():
+    code, output, error = run([
+        "systemctl", "show", "--no-pager",
+        "--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,ExecMainStartTimestampMonotonic",
+        MINECRAFT_UPDATE_SERVICE,
+    ], timeout=5)
+    if code != 0:
+        return {"configured": False, "running": False, "error": (error or output)[-240:]}
+    properties = {}
+    for line in output.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            properties[key] = value
+    active = properties.get("ActiveState", "unknown")
+    return {
+        "configured": properties.get("LoadState") == "loaded",
+        "running": active in {"activating", "active", "reloading"},
+        "state": active,
+        "substate": properties.get("SubState", "unknown"),
+        "result": properties.get("Result", "unknown"),
+        "exitCode": properties.get("ExecMainStatus", ""),
+        "startMonotonic": properties.get("ExecMainStartTimestampMonotonic", "0"),
+    }
 
 
 def mount_info(path):
@@ -1417,6 +1443,16 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self.send_json(503, {"error": "Collaborator records are unavailable."})
             return
+        if parsed.path == "/api/minecraft/update-status":
+            user = auth_user(self)
+            if not user:
+                self.send_json(401, {"error": "Minecraft access is required."})
+                return
+            if not minecraft_admin_user(user):
+                self.send_json(403, {"error": "Minecraft Admin access is required to inspect update operations."})
+                return
+            self.send_json(200, minecraft_update_status())
+            return
         if parsed.path == "/api/minecraft/overview":
             user = auth_user(self)
             if not user:
@@ -2130,6 +2166,9 @@ class Handler(BaseHTTPRequestHandler):
         if not auth_user(self):
             self.send_json(401, {"error": "authenticated owner session required"})
             return
+        if self.path == "/api/minecraft/lifecycle" and not minecraft_admin_user(auth_user(self)):
+            self.send_json(403, {"error": "Minecraft Admin access is required to control the server."})
+            return
         if self.path == "/api/minecraft/settings":
             user = auth_user(self)
             if not minecraft_admin_user(user):
@@ -2336,7 +2375,27 @@ class Handler(BaseHTTPRequestHandler):
             if lifecycle not in {"start", "stop", "restart", "update"}:
                 self.send_json(400, {"error": "action must be start, stop, restart, or update"})
                 return
-            if lifecycle in {"stop", "restart", "update"}:
+            if lifecycle == "update":
+                storage = ensure_cloud_storage()
+                if not storage["available"]:
+                    self.send_json(503, {"error": f"Minecraft update was not started because the verified external-HDD backup destination is unavailable. {storage['message']}", "storage": storage})
+                    return
+                status = minecraft_update_status()
+                if not status.get("configured"):
+                    self.send_json(503, {"error": "The background Minecraft updater is not installed yet. Install the repository updater script and manual-update systemd unit, then reload systemd."})
+                    return
+                if status.get("running"):
+                    self.send_json(409, {"error": "A Minecraft update is already running."})
+                    return
+                previous_start = status.get("startMonotonic", "0")
+                run(["systemctl", "reset-failed", MINECRAFT_UPDATE_SERVICE], timeout=5)
+                code, stdout, stderr = run(["systemctl", "start", "--no-block", MINECRAFT_UPDATE_SERVICE], timeout=8)
+                if code != 0:
+                    self.send_json(502, {"error": "The background Minecraft update could not be started.", "detail": (stderr or stdout)[-240:]})
+                    return
+                self.send_json(202, {"ok": True, "action": "update", "previousStartMonotonic": previous_start, "output": "Update queued. The safe updater will back up to the verified external HDD, postpone if players are online, update Paper/Geyser/Floodgate, and check server health."})
+                return
+            if lifecycle in {"stop", "restart"}:
                 storage = ensure_cloud_storage()
                 if not storage["available"]:
                     self.send_json(503, {"error": f"Minecraft {lifecycle} was not run because a verified external-HDD backup destination is unavailable. {storage['message']}", "storage": storage})
@@ -2345,14 +2404,8 @@ class Handler(BaseHTTPRequestHandler):
                 if backup_code != 0:
                     self.send_json(502, {"error": "Minecraft backup failed; lifecycle action was not run", "detail": backup_stderr[-300:] or backup_stdout[-300:]})
                     return
-            if lifecycle == "update":
-                code, stdout, stderr = run(["docker", "compose", "-f", COMPOSE_FILE, "pull", "minecraft"], timeout=180)
-                if code == 0:
-                    code, stdout2, stderr2 = run(["docker", "compose", "-f", COMPOSE_FILE, "up", "-d", "minecraft"], timeout=60)
-                    stdout = f"{stdout}\n{stdout2}"; stderr = f"{stderr}\n{stderr2}"
-            else:
-                compose_action = "up -d" if lifecycle == "start" else lifecycle
-                code, stdout, stderr = run(["docker", "compose", "-f", COMPOSE_FILE, *compose_action.split(), "minecraft"], timeout=45)
+            compose_action = "up -d" if lifecycle == "start" else lifecycle
+            code, stdout, stderr = run(["docker", "compose", "-f", COMPOSE_FILE, *compose_action.split(), "minecraft"], timeout=45)
             if code != 0:
                 self.send_json(502, {"error": "Minecraft lifecycle command failed", "detail": stderr[-300:]})
                 return

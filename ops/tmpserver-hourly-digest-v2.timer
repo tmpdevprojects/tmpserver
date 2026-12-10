@@ -1,0 +1,11 @@
+[Unit]
+Description=Send the TMP Server hourly status pulse
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=3m
+Unit=tmpserver-hourly-digest-v2.service
+
+[Install]
+WantedBy=timers.target

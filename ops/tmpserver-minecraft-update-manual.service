@@ -1,0 +1,11 @@
+[Unit]
+Description=TMP Server Minecraft update requested from the Admin panel
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/tmpserver-minecraft-update --manual
+TimeoutStartSec=15min
+StandardOutput=journal
+StandardError=journal

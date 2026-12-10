@@ -33,7 +33,7 @@ COLLABORATOR_READ_PATHS = {
     "/api/minecraft/settings",
     "/api/minecraft/logs",
 }
-ADMIN_ONLY_READ_PATHS = {"/api/minecraft/plugins", "/api/minecraft/players"}
+ADMIN_ONLY_READ_PATHS = {"/api/minecraft/plugins", "/api/minecraft/players", "/api/minecraft/update-status"}
 ADMIN_WRITE_PATHS = {
     "/api/minecraft/plugins/upload",
     "/api/minecraft/plugins/delete",

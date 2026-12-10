@@ -1,0 +1,18 @@
+[Unit]
+Description=TMP Server hourly status pulse email (v2 renderer)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/tmpserver/hourly-digest.env
+ExecStart=/usr/local/bin/tmpserver-hourly-digest-v2
+TimeoutStartSec=90
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
