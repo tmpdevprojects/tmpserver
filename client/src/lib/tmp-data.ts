@@ -43,6 +43,7 @@ export type LogEntry = {
 
 export type HostState = {
   host: { hostname: string; os: string; architecture: string; uptimeSeconds: number; agentUptimeSeconds: number };
+  battery?: { available: boolean; percent: number | null; status: string };
   memory: { totalBytes: number; availableBytes: number; usedPercent: number };
   disk: { totalBytes: number; freeBytes: number; usedPercent: number };
   network: { interface: string; linkMbps: number; sampleSeconds: number; rxBytes: number; txBytes: number; rxBytesPerSecond: number; txBytesPerSecond: number; rxPacketsPerSecond: number; txPacketsPerSecond: number; rxDropped: number; txDropped: number };

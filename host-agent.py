@@ -28,6 +28,7 @@ from urllib.request import Request, urlopen
 from ops import tmpserver_auth
 from ops import tmpserver_redaction
 from ops.tmpserver_os import get_tmp_os_label
+from ops.tmpserver_power import battery_state
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("TMP_AGENT_PORT", "8787"))
@@ -754,6 +755,7 @@ def host_state():
         services.append({"name": site["name"], "slug": site["slug"], "status": "running" if site.get("active") else "stopped", "ports": f"HTTPS · {site['domain']}", "kind": "Web app", "domain": site["domain"], "files": website_state(site)["files"], "bytes": website_state(site)["bytes"]})
     return {
         "host": {"hostname": os.uname().nodename, "os": get_tmp_os_label(), "architecture": os.uname().machine, "uptimeSeconds": round(uptime), "agentUptimeSeconds": round(time.time() - STARTED)},
+        "battery": battery_state(),
         "memory": {"totalBytes": total, "availableBytes": available, "usedPercent": round((total - available) / total * 100, 1) if total else 0},
         "disk": {"totalBytes": disk.total, "freeBytes": disk.free, "usedPercent": round((disk.total - disk.free) / disk.total * 100, 1) if disk.total else 0},
         "network": network,
@@ -1181,7 +1183,8 @@ def minecraft_overview():
     public_host = os.environ.get("MINECRAFT_PUBLIC_HOSTNAME", "play.tmpserver.com").strip() or "play.tmpserver.com"
     return {"container": state, "health": health, "onlinePlayers": players["online"], "onlineCount": len(players["online"]),
             "maxPlayers": minecraft_settings().get("maxPlayers", 0), "javaHost": public_host, "javaPort": 25565,
-            "bedrockHost": public_host, "bedrockPort": 19132, "bedrockTransport": "Geyser · TCP + UDP", "playersAvailable": players["available"]}
+            "bedrockHost": public_host, "bedrockPort": 19132, "bedrockTransport": "Geyser · TCP + UDP", "playersAvailable": players["available"],
+            "battery": battery_state()}
 
 
 def minecraft_log_tail():

@@ -586,3 +586,10 @@ table { width: 100%; border-collapse: collapse; min-width: 720px; } th { color: 
   .cloud-preview-content img { max-height: calc(94vh - 120px); }
   .cloud-preview-content iframe { height: 78vh; }
 }
+
+/* Live laptop battery telemetry added to the node status row. */
+.node-stat-row { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 520px) {
+  .node-stat-row { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 8px; }
+  .node-stat-row > div:nth-child(3) { padding-left: 0; border-left: 0; }
+}

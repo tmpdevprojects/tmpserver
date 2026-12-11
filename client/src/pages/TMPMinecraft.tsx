@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
-import { Activity, ArrowDownToLine, Ban, Check, ChevronRight, CircleHelp, CloudDownload, FileClock, HardDrive, KeyRound, ListPlus, LoaderCircle, LockKeyhole, LogOut, Moon, Play, RefreshCw, Save, Search, Settings2, Shield, ShieldCheck, Sun, TerminalSquare, Trash2, Upload, Users, UserRoundCog, X } from "lucide-react";
+import { Activity, ArrowDownToLine, Ban, Battery, Check, ChevronRight, CircleHelp, CloudDownload, FileClock, HardDrive, KeyRound, ListPlus, LoaderCircle, LockKeyhole, LogOut, Moon, Play, RefreshCw, Save, Search, Settings2, Shield, ShieldCheck, Sun, TerminalSquare, Trash2, Upload, Users, UserRoundCog, X } from "lucide-react";
 import { useTMPAuth } from "@/lib/tmp-auth";
 import TMPAccountSecurity from "@/components/TMPAccountSecurity";
 import "./TMPMinecraft.css";
 
 type Tab = "overview" | "players" | "plugins" | "console" | "logs" | "backups" | "settings" | "access";
-type Overview = { container?: string; health?: string; onlinePlayers?: string[]; onlineCount?: number; maxPlayers?: number; javaHost?: string; javaPort?: number; bedrockHost?: string; bedrockPort?: number; bedrockTransport?: string; playersAvailable?: boolean };
+type BatteryTelemetry = { available: boolean; percent: number | null; status: string };
+type Overview = { container?: string; health?: string; onlinePlayers?: string[]; onlineCount?: number; maxPlayers?: number; javaHost?: string; javaPort?: number; bedrockHost?: string; bedrockPort?: number; bedrockTransport?: string; playersAvailable?: boolean; battery?: BatteryTelemetry };
 type MinecraftSettings = { viewDistance: number; simulationDistance: number; maxPlayers: number; whitelistEnabled: boolean; type: string; version: string; memory: string; motd: string; whitelistedPlayers: string[]; ops: string[]; playerNamesRedacted?: boolean };
 type PlayerData = { online: string[]; whitelisted: string[]; operators: string[]; available: boolean };
 type Plugin = { name: string; size: number; modified: number };
@@ -28,6 +29,12 @@ function prettyBytes(bytes: number) {
 function MinecraftState({ value }: { value?: string }) {
   const state = (value || "unknown").toLowerCase();
   return <span className={`mc-state ${state === "running" || state === "healthy" ? "good" : state === "starting" || state === "restarting" ? "pending" : "bad"}`}><i />{state}</span>;
+}
+function BatteryBadge({ value }: { value?: BatteryTelemetry }) {
+  const percentValue = value?.available === true && typeof value.percent === "number" ? value.percent : null;
+  const percent = percentValue === null ? "N/A" : `${percentValue}%`;
+  const title = percentValue === null ? "Laptop battery not detected by host" : `Laptop battery: ${percentValue}% · ${value?.status ?? "status unavailable"}`;
+  return <span className={`tmp-mc-battery ${percentValue !== null && percentValue <= 20 ? "low" : ""}`} title={title} aria-label={title}><Battery size={14} /><b>{percent}</b></span>;
 }
 
 export default function TMPMinecraft() {
@@ -213,7 +220,7 @@ export default function TMPMinecraft() {
       <nav className="tmp-mc-nav" aria-label="Minecraft operations">{tabs.filter(item => !readOnly || ["overview", "logs", "settings", "access"].includes(item.id)).map(item => <button key={item.id} className={tab === item.id ? "active" : ""} onClick={() => setTab(item.id)}><item.icon size={17} /><span>{item.label}</span>{item.id === "access" && user.role === "owner" && <i className="tmp-mc-nav-owner">Owner</i>}</button>)}</nav>
       <div className="tmp-mc-sidebar-bottom"><div className="tmp-mc-account"><span className="tmp-mc-user-avatar">{user.email.slice(0,1).toUpperCase()}</span><span><strong>{user.email.split("@")[0]}</strong><small>{user.role} · Minecraft access</small></span></div><button className="tmp-mc-side-action" onClick={() => void signOut()}><LogOut size={15} /> Sign out</button><p>Viewer: read-only · Admin: Minecraft controls</p></div>
     </aside>
-    <main className="tmp-mc-main"><header className="tmp-mc-topbar"><div className="tmp-mc-breadcrumb"><span>Workspace</span><ChevronRight size={14} /><strong>Minecraft</strong><ChevronRight size={14} /><b>{tabs.find(item => item.id === tab)?.label}</b></div><div className="tmp-mc-top-actions"><span className="tmp-mc-session-chip"><ShieldCheck size={14} /> {user.role.toUpperCase()}</span><button className="tmp-mc-icon-button" title="Toggle light/dark mode" aria-label="Toggle light and dark mode" onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}</button><button className="tmp-mc-button secondary" onClick={() => void refresh()} disabled={busy}><RefreshCw size={15} className={busy ? "mc-spin" : ""} /> Refresh</button><a className="tmp-mc-icon-button" href="mailto:infrastructure@tmp-inc.uk" aria-label="Contact support"><CircleHelp size={17} /></a></div></header>
+    <main className="tmp-mc-main"><header className="tmp-mc-topbar"><div className="tmp-mc-breadcrumb"><span>Workspace</span><ChevronRight size={14} /><strong>Minecraft</strong><ChevronRight size={14} /><b>{tabs.find(item => item.id === tab)?.label}</b></div><div className="tmp-mc-top-actions"><BatteryBadge value={overview?.battery} /><span className="tmp-mc-session-chip"><ShieldCheck size={14} /> {user.role.toUpperCase()}</span><button className="tmp-mc-icon-button" title="Toggle light/dark mode" aria-label="Toggle light and dark mode" onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}</button><button className="tmp-mc-button secondary" onClick={() => void refresh()} disabled={busy}><RefreshCw size={15} className={busy ? "mc-spin" : ""} /> Refresh</button><a className="tmp-mc-icon-button" href="mailto:infrastructure@tmp-inc.uk" aria-label="Contact support"><CircleHelp size={17} /></a></div></header>
       <div className="tmp-mc-content"><div className="tmp-mc-page-title"><div><p className="tmp-mc-eyebrow">TMP SERVER / MINECRAFT OPERATIONS</p><h1>{tab === "overview" ? "Server overview" : tabs.find(item => item.id === tab)?.label}</h1><p>{tab === "overview" ? "Monitor health, players, and live server operations." : "Manage your Minecraft server from one role-aware control panel."}</p></div><span className="tmp-mc-updated">{lastUpdated ? `Updated ${lastUpdated}` : "Connecting to host agent…"}</span></div>
         {readOnly && <div className="tmp-mc-viewer-banner"><LockKeyhole size={16} /><span><strong>Viewer access</strong> — you can inspect status, non-identifying settings, and bounded logs with player names redacted; player inventories and plugin listings are Admin-only.</span></div>}
         {error && <div className="tmp-mc-alert error" role="alert"><X size={16} /><span>{error}</span><button onClick={() => setError("")}>Dismiss</button></div>}{message && <div className="tmp-mc-alert success" role="status"><Check size={16} /><span>{message}</span><button onClick={() => setMessage("")}>Dismiss</button></div>}
